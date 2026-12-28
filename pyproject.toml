@@ -1,0 +1,37 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "blueprint2glb"
+version = "0.1.0"
+description = "Turn CAD files and drawings into GLB models with named parts, plus a web viewer"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy",
+    "trimesh>=5",
+    "ezdxf",
+    "shapely",
+    "mapbox_earcut",
+    "scipy",
+    "networkx",
+    "cascadio",
+]
+
+[project.optional-dependencies]
+ai = ["anthropic"]
+dev = ["pytest", "ruff", "build"]
+
+[project.scripts]
+blueprint2glb = "blueprint2glb.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/blueprint2glb"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100

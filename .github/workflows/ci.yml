@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ["3.11", "3.13"]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - run: pip install -e .[dev,ai]
+      - run: ruff check
+      - run: ruff format --check
+      - run: pytest
+      - name: Convert the examples
+        run: |
+          blueprint2glb convert examples/skid.spec.json -o out/skid
+          for file in examples/*.dxf; do
+            blueprint2glb convert "$file" -o "out/$(basename "$file" .dxf)"
+          done
+      - run: python -m build --wheel
+      - name: Check the viewer is in the wheel
+        run: python -m zipfile -l dist/*.whl | grep blueprint2glb/viewer/index.html
+      - uses: actions/upload-artifact@v7
+        with:
+          name: blueprint2glb-${{ matrix.os }}-py${{ matrix.python }}
+          path: |
+            out/
+            dist/*.whl

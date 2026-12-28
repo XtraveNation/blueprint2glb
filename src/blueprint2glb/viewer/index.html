@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>blueprint2glb viewer</title>
+<style>
+  body { margin: 0; display: flex; height: 100vh; font: 14px system-ui, sans-serif; color: #e4e8ec; background: #1b1f24; }
+  #view { flex: 1; min-width: 0; position: relative; }
+  #view canvas { position: absolute; inset: 0; }
+  #status { position: absolute; z-index: 1; margin: 12px; }
+  aside { width: 240px; overflow-y: auto; background: #242a31; }
+  h1 { font-size: 14px; margin: 12px; }
+  ul { list-style: none; margin: 0; padding: 0; }
+  li { display: flex; align-items: center; }
+  li.selected { background: #2f5f8f; }
+  li button { flex: 1; min-width: 0; padding: 6px 4px; border: 0; background: none; color: inherit; font: inherit;
+    text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
+  li input { margin: 0 8px 0 12px; }
+  @media (max-width: 600px) { body { flex-direction: column; } aside { width: auto; height: 35vh; } }
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.188.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.188.0/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<main id="view"><div id="status" role="status">Loading… (needs access to cdn.jsdelivr.net)</div></main>
+<aside><h1>Parts</h1><ul id="parts"></ul></aside>
+<script type="module">
+import * as THREE from "three";
+import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
+import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+
+// postMessage is accepted from this page's own origin and from origins listed here,
+// e.g. "https://hmi.example.com". Never add "*" or "null": any site could then drive the model.
+const ALLOWED_ORIGINS = [];
+
+const view = document.getElementById("view");
+const status = document.getElementById("status");
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(window.devicePixelRatio);
+view.append(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color("#1b1f24");
+scene.environment = new THREE.PMREMGenerator(renderer).fromScene(new RoomEnvironment()).texture;
+scene.environmentIntensity = 0.5;
+const sun = new THREE.DirectionalLight("#ffffff", 1.2);
+sun.position.set(1, 2, 1.5);
+scene.add(sun);
+
+const camera = new THREE.PerspectiveCamera(45, 1);
+const controls = new OrbitControls(camera, renderer.domElement);
+
+const parts = new Map(); // name -> { object, meshes, originals, row, checkbox, pivot, axis, rpm }
+let selected = null;
+
+function addPart(name, object) {
+  // A node with several materials becomes a group of unnamed meshes.
+  const meshes = object.isMesh ? [object] : object.children.filter((child) => child.isMesh);
+  for (const mesh of meshes) {
+    mesh.material = mesh.material.clone(); // parts may share a material
+    mesh.userData.part = name;
+  }
+
+  const row = document.createElement("li");
+  const checkbox = document.createElement("input");
+  checkbox.type = "checkbox";
+  checkbox.checked = true;
+  checkbox.setAttribute("aria-label", `Show ${name}`);
+  checkbox.addEventListener("change", () => setPart(name, { visible: checkbox.checked }));
+  const button = document.createElement("button");
+  button.textContent = button.title = name; // names come from untrusted files: text only
+  button.addEventListener("click", () => select(name));
+  row.append(checkbox, button);
+  document.getElementById("parts").append(row);
+
+  const originals = meshes.map((mesh) => mesh.material.clone());
+  parts.set(name, { object, meshes, originals, row, checkbox, pivot: null, axis: null, rpm: 0 });
+}
+
+function select(name) {
+  selected = name === selected ? null : name;
+  for (const [key, part] of parts) {
+    part.row.classList.toggle("selected", key === selected);
+    part.meshes.forEach((mesh, i) => {
+      const { emissive } = part.originals[i]; // absent on unlit materials
+      if (emissive) mesh.material.emissive.set(key === selected ? "#2a5a8a" : emissive);
+    });
+  }
+  if (selected) parts.get(selected).row.scrollIntoView({ block: "nearest" });
+}
+
+function setSpin(part, spin) {
+  const { rpm, axis = "y" } = typeof spin === "number" ? { rpm: spin } : (spin ?? { rpm: 0 });
+  if (!Number.isFinite(rpm) || !["x", "y", "z"].includes(axis)) {
+    throw new TypeError("spin must be a number (rpm) or {rpm, axis: 'x'|'y'|'z'}");
+  }
+  part.rpm = rpm;
+  if (!rpm) return;
+  if (!part.pivot) {
+    // Turn about the centre of the part, not the origin of the model.
+    const parent = part.object.parent;
+    const centre = new THREE.Box3().setFromObject(part.object).getCenter(new THREE.Vector3());
+    part.pivot = new THREE.Group();
+    part.pivot.position.copy(parent.worldToLocal(centre));
+    parent.add(part.pivot);
+    part.pivot.attach(part.object);
+  }
+  const world = new THREE.Vector3(+(axis === "x"), +(axis === "y"), +(axis === "z"));
+  part.axis = world.transformDirection(part.pivot.parent.matrixWorld.clone().invert());
+}
+
+// Returns false when there is no part with that name.
+function setPart(name, { color, visible, spin } = {}) {
+  const part = parts.get(name);
+  if (!part) return false;
+  if (color !== undefined) {
+    if (color !== null && !/^#[0-9a-f]{6}$/i.test(color)) {
+      throw new TypeError("color must be '#rrggbb', or null to reset");
+    }
+    part.meshes.forEach((mesh, i) => {
+      const { color: own, map, vertexColors } = part.originals[i];
+      mesh.material.color.set(color ?? own);
+      // Textures and vertex colours would tint the colour asked for.
+      mesh.material.map = color ? null : map;
+      mesh.material.vertexColors = color ? false : vertexColors;
+      mesh.material.needsUpdate = true;
+    });
+  }
+  if (visible !== undefined) part.object.visible = part.checkbox.checked = Boolean(visible);
+  if (spin !== undefined) setSpin(part, spin);
+  return true;
+}
+
+async function load() {
+  const response = await fetch("manifest.json");
+  if (!response.ok) throw new Error(`manifest.json: HTTP ${response.status}`);
+  const manifest = await response.json();
+  const gltf = await new GLTFLoader().loadAsync(encodeURIComponent(manifest.model));
+
+  // three.js rewrites node names ("P-101 A" -> "P-101_A"), so look the original up in the file.
+  const objects = new Map();
+  gltf.scene.traverse((object) => {
+    const index = gltf.parser.associations.get(object)?.nodes;
+    if (index !== undefined) objects.set(gltf.parser.json.nodes[index].name, object);
+  });
+  for (const { name } of manifest.parts) if (objects.has(name)) addPart(name, objects.get(name));
+  scene.add(gltf.scene);
+  scene.updateMatrixWorld(true);
+
+  const sphere = new THREE.Box3().setFromObject(gltf.scene).getBoundingSphere(new THREE.Sphere());
+  const distance = (sphere.radius * 1.2) / Math.sin(THREE.MathUtils.degToRad(camera.fov / 2));
+  camera.near = sphere.radius / 100;
+  camera.far = sphere.radius * 100;
+  camera.position.set(1, 0.7, 1).setLength(distance).add(sphere.center);
+  controls.target.copy(sphere.center);
+  status.remove();
+}
+
+const ready = load();
+ready.catch((error) => { status.textContent = `Could not load the model: ${error.message}`; });
+window.viewer = { ready, setPart, parts: () => [...parts.keys()] };
+
+window.addEventListener("message", async (event) => {
+  const trusted = event.origin !== "null" && [location.origin, ...ALLOWED_ORIGINS].includes(event.origin);
+  if (!trusted || event.data?.type !== "setPart") return;
+  await ready;
+  setPart(event.data.name, event.data);
+});
+
+let pressed = null;
+renderer.domElement.addEventListener("pointerdown", (event) => { pressed = [event.clientX, event.clientY]; });
+renderer.domElement.addEventListener("click", (event) => {
+  if (Math.hypot(event.clientX - pressed[0], event.clientY - pressed[1]) > 4) return; // an orbit drag
+  const box = renderer.domElement.getBoundingClientRect();
+  const pointer = new THREE.Vector2(
+    ((event.clientX - box.left) / box.width) * 2 - 1,
+    1 - ((event.clientY - box.top) / box.height) * 2,
+  );
+  const raycaster = new THREE.Raycaster();
+  raycaster.setFromCamera(pointer, camera);
+  const hidden = (object) => object && (!object.visible || hidden(object.parent));
+  const hit = raycaster.intersectObject(scene).find(({ object }) => object.userData.part && !hidden(object));
+  if (hit) select(hit.object.userData.part);
+  else if (selected) select(selected);
+});
+
+new ResizeObserver(() => {
+  renderer.setSize(view.clientWidth, view.clientHeight);
+  camera.aspect = view.clientWidth / view.clientHeight;
+  camera.updateProjectionMatrix();
+}).observe(view);
+
+let last = 0;
+renderer.setAnimationLoop((now) => {
+  const seconds = Math.min((now - last) / 1000, 0.1);
+  last = now;
+  for (const { rpm, pivot, axis } of parts.values()) {
+    if (rpm) pivot.rotateOnWorldAxis(axis, ((rpm * 2 * Math.PI) / 60) * seconds);
+  }
+  controls.update();
+  renderer.render(scene, camera);
+});
+</script>
+</body>
+</html>
