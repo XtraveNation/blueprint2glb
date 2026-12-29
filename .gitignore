@@ -7,4 +7,6 @@ build/
 dist/
 out/
 .env
-.claude/
+.claude/*
+!.claude/commands/
+bench/.cache/

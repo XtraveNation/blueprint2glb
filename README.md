@@ -202,7 +202,11 @@ Require a login on `state` if the tag values are not public.
 ```sh
 pip install -e .[dev,ai]
 ruff check && ruff format --check && pytest
+python bench/score.py       # what converts correctly, and what does not yet
 ```
+
+[IMPROVE.md](IMPROVE.md) describes how to work through the gaps, and [LESSONS.md](LESSONS.md) what was
+learnt so far.
 
 ## License
 

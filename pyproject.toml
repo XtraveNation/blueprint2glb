@@ -32,6 +32,7 @@ packages = ["src/blueprint2glb"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["bench"]
 
 [tool.ruff]
 line-length = 100
