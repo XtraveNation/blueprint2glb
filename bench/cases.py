@@ -382,7 +382,7 @@ def _(doc, space):
     space.add_lwpolyline(points, format="xyb", close=True)
 
 
-@dxf("dxf-slot-lines-and-arcs", "backlog", "--height", "10", **SLOT)
+@dxf("dxf-slot-lines-and-arcs", "supported", "--height", "10", **SLOT)
 def _(doc, space):
     """The same slot as loose pieces, in no particular order or direction."""
     space.add_line((0, 0), (100, 0))
@@ -391,7 +391,7 @@ def _(doc, space):
     space.add_arc((100, 20), 20, 270, 90)
 
 
-@dxf("dxf-loose-lines-near-misses", "backlog", "--height", "300", **BOX)
+@dxf("dxf-loose-lines-near-misses", "supported", "--height", "300", **BOX)
 def _(doc, space):
     """Ends that miss each other by 0.01 mm, as drawn without snapping."""
     space.add_line((0, 0), (100, 0))
@@ -478,13 +478,25 @@ def _(folder):
     return folder / "a.dxf"
 
 
-@case("dxf-minimal-lwpolyline", "backlog", "--units", "mm", "--height", "300", **BOX)
+@case("dxf-minimal-lwpolyline", "supported", "--units", "mm", "--height", "300", **BOX)
 def _(folder):
     """The same with LWPOLYLINE, without the subclass markers (group code 100) it should have."""
     points = [t for x, y in rect(0, 0, 100, 200) for t in ((10, x), (20, y))]
     text = tags(
         (0, "SECTION"), (2, "ENTITIES"), (0, "LWPOLYLINE"), (8, "0"), (90, 4), (70, 1), *points,
         (0, "ENDSEC"), (0, "EOF"),
+    )  # fmt: skip
+    (folder / "a.dxf").write_text(text)
+    return folder / "a.dxf"
+
+
+@case("dxf-lwpolyline-no-version", "supported", "--units", "mm", "--height", "300", **BOX)
+def _(folder):
+    """With the subclass markers, but without the header that says which version it is."""
+    points = [t for x, y in rect(0, 0, 100, 200) for t in ((10, x), (20, y))]
+    text = tags(
+        (0, "SECTION"), (2, "ENTITIES"), (0, "LWPOLYLINE"), (100, "AcDbEntity"), (8, "0"),
+        (100, "AcDbPolyline"), (90, 4), (70, 1), *points, (0, "ENDSEC"), (0, "EOF"),
     )  # fmt: skip
     (folder / "a.dxf").write_text(text)
     return folder / "a.dxf"
@@ -567,7 +579,7 @@ def _(doc, space):
 
 @dxf(
     "walls-curved",
-    "backlog",
+    "supported",
     "--walls",
     size=(3.1, 3.1, 2.4),
     volume=math.pi / 4 * (3.1**2 - 3**2) * 2.4,
@@ -580,7 +592,7 @@ def _(doc, space):
     space.add_line((0, 3000), (0, 3100), dxfattribs={"layer": "A-WALL"})
 
 
-@dxf("walls-wide-polyline", "backlog", "--walls", size=(4, 0.1, 2.4), volume=4 * 0.1 * 2.4)
+@dxf("walls-wide-polyline", "supported", "--walls", size=(4, 0.1, 2.4), volume=4 * 0.1 * 2.4)
 def _(doc, space):
     """One polyline as wide as the wall."""
     space.add_lwpolyline([(0, 0), (4000, 0)], dxfattribs={"layer": "A-WALL", "const_width": 100})

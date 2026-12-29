@@ -4,7 +4,10 @@ Closed outlines (polylines, circles, ellipses, splines) are extruded upwards fro
 A lone circle becomes a cylinder. An outline inside another on the same layer, at the same
 elevation and height, is a hole in it. Parts are named <layer>_<n>.
 
-With walls=True, pairs of parallel lines are extruded as walls instead, and nothing else is.
+Loose lines, arcs and open polylines on one layer count as an outline where they join end to end.
+
+With walls=True, pairs of parallel lines or concentric arcs, and polylines as wide as a wall, are
+extruded as walls instead, and nothing else is.
 
 Extrusion height: the entity's thickness, else the height argument, else 1 metre (walls 2.4 metres).
 """
@@ -21,20 +24,43 @@ import numpy as np
 import shapely
 from ezdxf import recover
 from ezdxf.addons import odafc
+from ezdxf.entities import LWPolyline, Spline
 from ezdxf.lldxf.const import DXFError
+from ezdxf.lldxf.tags import Tags
 from ezdxf.path import make_path
-from shapely.geometry import Point, Polygon
+from scipy.sparse import coo_array
+from scipy.sparse.csgraph import connected_components
+from scipy.spatial import KDTree
+from shapely.geometry import LinearRing, LineString, Point, Polygon
 
 from ..spec import UNITS
-from .walls import find_walls
+from .walls import THICKEST, THINNEST, find_walls
 
 INSUNITS = {1: "in", 2: "ft", 4: "mm", 5: "cm", 6: "m"}
-OUTLINES = {"LWPOLYLINE", "POLYLINE", "CIRCLE", "ELLIPSE", "SPLINE"}
+OUTLINES = {"LWPOLYLINE", "POLYLINE", "CIRCLE", "ELLIPSE", "SPLINE", "LINE", "ARC"}
+JOIN_GAP = 2e-5  # metres between the ends of loose lines that are meant to touch
 DWG_HELP = (
     "reading DWG needs a converter. Install ODA File Converter "
     "(https://www.opendesign.com/guestfiles/oda_file_converter) or LibreDWG's dwg2dxf and put it "
     "on PATH, or save the drawing as DXF from your CAD program"
 )
+
+
+def _accept_missing_markers(entity_class):
+    """Let ezdxf load entities without subclass markers, as simple exporters write them."""
+    load = entity_class.load_dxf_attribs
+
+    def load_dxf_attribs(self, processor=None):
+        if processor and len(processor.subclasses) < 3:
+            everything = Tags(tag for tags in processor.subclasses for tag in tags)
+            processor.subclasses += [everything] * (3 - len(processor.subclasses))
+        return load(self, processor)
+
+    entity_class.load_dxf_attribs = load_dxf_attribs
+
+
+_accept_missing_markers(LWPolyline)
+_accept_missing_markers(Spline)
 
 
 def load_dxf(
@@ -63,15 +89,18 @@ def load_dxf(
         raise ValueError(f"units must be one of {', '.join(UNITS)}, got {units!r}")
     default_height = height or round((2.4 if walls else 1) / UNITS[units], 6)
 
-    groups = {}  # (layer, base, height) -> [(polygon, circle or None)], or segments for walls
+    groups = {}  # (layer, base, height) -> [(polygon, circle or None)], or what find_walls takes
+    loose = {}  # (layer, base, height) -> {key: (points, what)} of open outlines
     skipped = Counter()
     selected = False
-    add = _add_segments if walls else _add_outline
     for entity, layer in _entities(doc, doc.modelspace(), None, skipped):
         if (layers and not _matches(layer, layers)) or _matches(layer, skip_layers or []):
             continue
         selected = True
-        reason = add(entity, layer, default_height, groups)
+        if walls:
+            reason = _add_wall_lines(entity, layer, default_height, groups, UNITS[units])
+        else:
+            reason = _add_outline(entity, layer, default_height, groups, loose)
         if reason:
             skipped[reason] += 1
     if not selected and (layers or skip_layers):
@@ -79,6 +108,12 @@ def load_dxf(
             f"the layer selection leaves nothing visible in {path.name}; "
             "run 'blueprint2glb layers' on it to see its layers"
         )
+
+    for key, pieces in loose.items():
+        polygons, left = _join_loose(list(pieces.values()), JOIN_GAP / UNITS[units])
+        if polygons:
+            groups.setdefault(key, []).extend((polygon, None) for polygon in polygons)
+        skipped.update(left)
 
     parts = []
     count = Counter()
@@ -194,8 +229,8 @@ def _entities(doc, container, parent_layer, skipped):
             yield entity, layer
 
 
-def _add_outline(entity, layer, default_height, groups):
-    """Add a closed flat outline to its group, or return why it cannot be extruded."""
+def _add_outline(entity, layer, default_height, groups, loose):
+    """Add a flat outline to its group, or to loose if open, or say why it cannot be extruded."""
     kind = entity.dxftype()
     if kind not in OUTLINES:
         return kind
@@ -206,10 +241,15 @@ def _add_outline(entity, layer, default_height, groups):
         return f"empty {kind}"
     size = _path_size(path)
     points = np.array([tuple(p) for p in path.flattening(max(size / 1000, 1e-9))])
-    if len(points) < 3 or np.linalg.norm(points[0] - points[-1]) > size * 1e-6:
-        return f"open {kind}"
+    is_open = len(points) < 3 or np.linalg.norm(points[0] - points[-1]) > size * 1e-6
     if np.ptp(points[:, 2]) > size * 1e-6:
-        return f"tilted {kind}"
+        return f"{'open' if is_open else 'tilted'} {kind}"
+    key = (layer, *_base_and_height(entity, points[0, 2], default_height))
+    if is_open:
+        what = kind if kind in {"LINE", "ARC"} else f"open {kind}"
+        same = min(points.tobytes(), points[::-1].tobytes())  # a line drawn twice counts once
+        loose.setdefault(key, {})[same] = (points[:, :2], what)
+        return None
 
     circle = None
     if kind == "CIRCLE":
@@ -220,29 +260,130 @@ def _add_outline(entity, layer, default_height, groups):
         polygon = Polygon(points[:, :2])
     if not polygon.is_valid or polygon.area <= 0:
         return f"self-intersecting {kind}"
-    key = (layer, *_base_and_height(entity, points[0, 2], default_height))
     groups.setdefault(key, []).append((polygon, circle))
     return None
 
 
-def _add_segments(entity, layer, default_height, groups):
-    """Add the straight edges of a line or polyline to its group, or return why there are none."""
+def _join_loose(pieces, gap):
+    """Join (points, what) pieces end to end. Return (polygons, count of what was left over).
+
+    Where three or more ends meet it is unclear which way an outline goes, so it stops there.
+    """
+    # Ends 2i and 2i + 1 belong to piece i, so end ^ 1 is the other end of the same piece.
+    ends = np.array([(points[0], points[-1]) for points, _ in pieces]).reshape(-1, 2)
+    near = KDTree(ends).query_pairs(gap, output_type="ndarray")
+    links = coo_array((np.ones(len(near)), near.T), shape=(len(ends), len(ends)))
+    joint = connected_components(links, directed=False)[1]
+    members = {}
+    for end, j in enumerate(joint.tolist()):
+        members.setdefault(j, []).append(end)
+
+    def partner(end):
+        others = [e for e in members[joint[end]] if e != end]
+        return others[0] if len(others) == 1 else None
+
+    polygons, left, seen = [], Counter(), set()
+    for piece in range(len(pieces)):
+        if piece in seen:
+            continue
+        first = 2 * piece
+        while (before := partner(first)) is not None:
+            first = before ^ 1
+            if first == 2 * piece:
+                break  # all the way round
+        chain = [first]  # the end where each piece is entered
+        while (after := partner(chain[-1] ^ 1)) not in (None, first):
+            chain.append(after)
+        seen.update(end // 2 for end in chain)
+
+        polygon = Polygon()
+        if joint[first] == joint[chain[-1] ^ 1]:
+            ring = []
+            for end in chain:
+                points = pieces[end // 2][0]
+                ring.append(ends[members[joint[end]]].mean(axis=0)[None])
+                ring.append(points[::-1][1:-1] if end % 2 else points[1:-1])
+            ring = np.concatenate(ring)
+            if len(ring) > 2:
+                polygon = Polygon(ring)
+        if polygon.is_valid and polygon.area > gap * polygon.length:
+            polygons.append(polygon)
+        else:
+            left.update(pieces[end // 2][1] for end in chain)
+    return polygons, left
+
+
+def _add_wall_lines(entity, layer, default_height, groups, metres_per_unit):
+    """Add what find_walls takes from an entity to its group, or return why there is nothing."""
     kind = entity.dxftype()
-    if kind == "LINE":
+    if kind in {"LINE", "ARC"}:
         lines = [entity]
     elif kind == "LWPOLYLINE" or (
         kind == "POLYLINE" and (entity.is_2d_polyline or entity.is_3d_polyline)
     ):
-        lines = [e for e in entity.virtual_entities() if e.dxftype() == "LINE"]
+        wall = _wide_polyline(entity, metres_per_unit)
+        if wall:
+            polygon, z = wall
+            key = (layer, *_base_and_height(entity, z, default_height))
+            groups.setdefault(key, []).append(polygon)
+            return None
+        lines = list(entity.virtual_entities())
     else:
         return kind
-    # A plan is flat: a line that climbs is not a wall face.
-    flat = [e for e in lines if abs(e.dxf.start.z - e.dxf.end.z) < 1e-6]
-    for line in flat:
-        start, end = line.dxf.start, line.dxf.end
+    found = False
+    for line in lines:
+        start, end = (
+            (line.dxf.start, line.dxf.end)
+            if line.dxftype() == "LINE"
+            else (line.start_point, line.end_point)
+        )
+        # A plan is flat: a line that climbs is not a wall face.
+        if abs(start.z - end.z) >= 1e-6:
+            continue
+        item = [(start.x, start.y), (end.x, end.y)]
+        if line.dxftype() == "ARC":
+            if abs(line.dxf.extrusion.z) < 1 - 1e-6:
+                continue
+            if line.dxf.extrusion.z < 0:  # mirrored: it runs clockwise
+                item.reverse()
+            center = line.ocs().to_wcs(line.dxf.center)
+            item.append((center.x, center.y))
         key = (layer, *_base_and_height(entity, start.z, default_height))
-        groups.setdefault(key, []).append([(start.x, start.y), (end.x, end.y)])
-    return None if flat else f"curved or tilted {kind}"
+        groups.setdefault(key, []).append(item)
+        found = True
+    return None if found else f"empty or tilted {kind}"
+
+
+def _wide_polyline(entity, metres_per_unit):
+    """Return (outline, z) of a flat polyline drawn with a wall's thickness as its width."""
+    if entity.dxftype() == "LWPOLYLINE":
+        widths = {w for point in entity.get_points("se") for w in point}
+        if entity.dxf.const_width:
+            widths = {entity.dxf.const_width}
+    elif entity.is_2d_polyline:
+        default = (entity.dxf.default_start_width, entity.dxf.default_end_width)
+        widths = {
+            v.dxf.get(name, width)
+            for v in entity.vertices
+            for name, width in zip(("start_width", "end_width"), default, strict=True)
+        }
+    else:
+        return None
+    if not widths or np.ptp(list(widths)) > 1e-6 * max(widths):
+        return None  # tapered, such as an arrow
+    width = max(widths)
+    if not THINNEST - 1e-6 <= width * metres_per_unit <= THICKEST + 1e-6:
+        return None
+    path = make_path(entity)
+    if len(path) == 0:
+        return None
+    points = np.array([tuple(p) for p in path.flattening(width / 100)])
+    if np.ptp(points[:, 2]) > 1e-6:
+        return None
+    closed = len(points) > 3 and np.allclose(points[0], points[-1], rtol=0, atol=width / 100)
+    line = (LinearRing if closed else LineString)(points[:, :2])
+    wall = line.buffer(width / 2, cap_style="flat", join_style="mitre")
+    return None if wall.is_empty else (wall, points[0, 2])
 
 
 def _base_and_height(entity, z, default_height):

@@ -186,6 +186,43 @@ def test_nothing_to_extrude(drawing):
         drawing.load()
 
 
+def test_loose_pieces_join_into_outlines(drawing, capsys):
+    space = drawing.modelspace()
+    space.add_lwpolyline([(0, 0), (100, 0), (100, 50)])
+    space.add_line((0, 0), (0, 50))
+    space.add_line((0, 50), (0, 0))  # drawn twice
+    space.add_arc((50, 50), 50, 0, 180)
+    space.add_lwpolyline([(40, 20), (60, 20), (60, 40), (40, 40), (40, 20.01)])  # a hole
+    space.add_line((300, 0), (400, 0))  # leads nowhere
+    (part,) = drawing.load(height=1)["parts"]
+    (solid,) = solids({"units": "mm", "parts": [part]}).values()
+    area = 100 * 50 + np.pi * 50**2 / 2 - 20 * 20
+    assert solid.volume * 1e9 == pytest.approx(area, rel=1e-3)
+    assert "not converted: 1 LINE\n" in capsys.readouterr().err
+
+
+def test_loose_pieces_that_do_not_make_an_outline(drawing):
+    space = drawing.modelspace()
+    corners = rect(0, 0, 100, 100)
+    for start, end in zip(corners, corners[1:] + corners[:1], strict=True):
+        space.add_line(start, end)
+    drawing.load(height=1)
+    space.add_line((0, 0), (100, 100))  # now it is unclear which side is the outline
+    space.add_line((200, 0), (300, 0))
+    space.add_line((300, 0), (200, 0.5))  # a gap of 0.5 mm is not a near miss
+    space.add_line((200, 0.7), (200.01, 0.7))
+    with pytest.raises(ValueError, match="found 8 LINE"):
+        drawing.load(height=1)
+
+
+def test_loose_pieces_on_different_layers_stay_apart(drawing):
+    space = drawing.modelspace()
+    space.add_arc((0, 0), 5, 0, 180, dxfattribs={"layer": "A"})
+    space.add_line((-5, 0), (5, 0), dxfattribs={"layer": "B"})
+    with pytest.raises(ValueError, match="found 1 ARC, 1 LINE"):
+        drawing.load()
+
+
 def add_lines(space, layer, *segments):
     for start, end in segments:
         space.add_line(start, end, dxfattribs={"layer": layer})
@@ -267,6 +304,50 @@ def test_each_wall_face_is_used_once(drawing, capsys):
     assert "1 lines without a parallel partner" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("mirror", [1, -1])
+@pytest.mark.parametrize("start", [0, 200, 300])
+def test_curved_wall_meets_straight_walls(drawing, start, mirror):
+    """A quarter circle that runs on in a straight wall, anywhere on the circle."""
+    block = drawing.blocks.new("B")
+    for radius in (1000, 1100):
+        block.add_arc((0, 0), radius, 0, 90)
+        block.add_line((0, radius), (-2000, radius))
+    place = {"rotation": start, "xscale": mirror}
+    drawing.modelspace().add_blockref("B", (5e6, 0), dxfattribs=place)
+    (wall,) = solids(drawing.load(walls=True)).values()
+    area = np.pi / 4 * (1.1**2 - 1**2) + 2 * 0.1
+    assert wall.volume == pytest.approx(area * 2.4, rel=0.002)
+
+
+def test_curved_wall_with_a_door(drawing):
+    for radius in (3000, 3100):
+        for angles in ((20, 180), (180, 0)):
+            drawing.modelspace().add_arc((0, 0), radius, *angles)
+    (wall,) = solids(drawing.load(walls=True)).values()
+    area = np.pi * (3.1**2 - 3**2) * 340 / 360
+    assert wall.volume == pytest.approx(area * 2.4, rel=0.002)
+
+
+@pytest.mark.parametrize("old", [False, True])
+def test_wide_polylines_are_walls(drawing, old):
+    """Drawn along the middle of the wall. Corners are square and a closed one is a ring."""
+    space = drawing.modelspace()
+    ring = rect(0, 0, 4000, 3000)
+    corner = [(6000, 1000), (6000, 0), (8000, 0)]
+    for layer, points, close in (("RING", ring, True), ("CORNER", corner, False)):
+        if old:
+            line = space.add_polyline2d(points, close=close, dxfattribs={"layer": layer})
+            line.dxf.default_start_width = line.dxf.default_end_width = 100
+        else:
+            points = [(x, y, 100, 100) for x, y in points]
+            space.add_lwpolyline(points, close=close, dxfattribs={"layer": layer})
+    space.add_lwpolyline([(0, 9000, 100, 0), (500, 9000)], dxfattribs={"layer": "ARROW"})
+    parts = solids(drawing.load(walls=True))
+    assert set(parts) == {"RING_1", "CORNER_1"}
+    assert parts["RING_1"].volume == pytest.approx((4.1 * 3.1 - 3.9 * 2.9) * 2.4)
+    assert parts["CORNER_1"].volume == pytest.approx((2.05 + 0.95) * 0.1 * 2.4)
+
+
 def test_unrelated_lines_are_not_walls(drawing):
     space = drawing.modelspace()
     add_lines(
@@ -307,6 +388,22 @@ def test_list_layers(drawing, tmp_path):
     drawing.saveas(tmp_path / "plan.dxf")
     layers = list_layers(tmp_path / "plan.dxf")
     assert layers == {"PUMP": {"CIRCLE": 1}, "WALL": {"LINE": 2}}
+
+
+@pytest.mark.parametrize("header", ["", "0 SECTION 2 HEADER 9 $ACADVER 1 AC1015 0 ENDSEC "])
+@pytest.mark.parametrize("markers", [("", ""), ("100 AcDbEntity ", "100 AcDbPolyline ")])
+def test_polyline_from_a_simple_exporter(tmp_path, header, markers):
+    """Without a version, or without the subclass markers that belong to it."""
+    text = (
+        f"{header}0 SECTION 2 ENTITIES 0 LWPOLYLINE {markers[0]}8 PLATE {markers[1]}90 4 70 1 "
+        "39 5 10 0 20 0 10 9 20 0 10 9 20 9 10 0 20 9 0 ENDSEC 0 EOF"
+    )
+    path = tmp_path / "plan.dxf"
+    path.write_text(text.replace(" ", "\n") + "\n")
+    (part,) = load_dxf(path, units="mm")["parts"]
+    assert part["name"] == "PLATE_1"
+    assert part["height"] == 5
+    assert sorted(part["profile"]) == [[0, 0], [0, 9], [9, 0], [9, 9]]
 
 
 def test_not_a_dxf(tmp_path):
