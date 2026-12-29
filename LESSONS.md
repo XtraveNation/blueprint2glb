@@ -48,3 +48,5 @@ One dated line for each thing learnt, with the evidence. Newest last. See [IMPRO
   `dxf-external-reference` failed on this.
 - 2026-12-29: trimesh cannot read a binary PLY with faces of different sizes. Open. Evidence:
   `ply-binary-mixed-faces`.
+- 2026-12-29: Reading a trimesh scene graph right after changing it rehashes every node, so read all
+  nodes before updating any. Evidence: profile of 3,200 wall parts, 34 s before and 8 s after.

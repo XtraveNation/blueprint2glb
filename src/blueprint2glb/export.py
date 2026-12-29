@@ -48,8 +48,10 @@ def _recentre(scene):
     low = scene.bounds[0]
     origin = np.where(np.abs(low) > FAR, np.round(low), 0.0)
     shifts = {}  # by geometry, which several nodes can share
-    for node in list(scene.graph.nodes_geometry):
-        matrix, geometry = scene.graph[node]
+    # Read every node before changing any: each change makes trimesh rehash all of them on the next
+    # read, which takes half a minute for a few thousand parts.
+    nodes = [(node, *scene.graph[node]) for node in scene.graph.nodes_geometry]
+    for node, matrix, geometry in nodes:
         if geometry not in shifts:
             mesh = scene.geometry[geometry]
             centre = mesh.bounds.mean(axis=0)
@@ -57,7 +59,8 @@ def _recentre(scene):
             shifts[geometry] = centre if far else np.zeros(3)
             if far:
                 mesh.apply_translation(-centre)
-        move = trimesh.transformations.translation_matrix
-        matrix = move(-origin) @ matrix @ move(shifts[geometry])
-        scene.graph.update(frame_to=node, matrix=matrix, geometry=geometry)
+        if origin.any() or shifts[geometry].any():
+            move = trimesh.transformations.translation_matrix
+            matrix = move(-origin) @ matrix @ move(shifts[geometry])
+            scene.graph.update(frame_to=node, matrix=matrix, geometry=geometry)
     return origin
