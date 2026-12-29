@@ -7,28 +7,37 @@ lets another program colour, hide or spin each part.
 CAD file or drawing  ->  spec (editable JSON)  ->  model.glb + manifest.json + index.html
 ```
 
-STEP and mesh files skip the spec: their geometry is converted directly.
+STEP, IGES and mesh files skip the spec: their geometry is converted directly.
+
+It runs on Windows, Linux and macOS. CI tests all three, with Python 3.11 and 3.13.
 
 ## Limits
 
-- **Drawings (PNG, JPG, WEBP, PDF) are read by an AI model, which makes mistakes.** Check every
-  dimension in the generated spec before you rely on the model. Values the model had to guess should
-  be listed under `assumptions`, but a wrong reading may not be.
-- **Drawings are sent to Anthropic's API**, which needs an API key and costs money per drawing. Do
-  not use this path for drawings you may not share. All other formats are converted on your machine.
-- **DXF and DWG files are treated as flat plans.** Closed outlines are extruded upwards. Loose lines,
-  text and 3D solids are not converted. Export 3D CAD models as STEP instead.
-- **Floor plans need `--walls` and usually a layer selection**, see [Floor plans](#floor-plans). Even
-  then, curved walls and walls drawn as a single line are missed, and doors and windows are not
-  modelled. Check the units too: a file header can be wrong, so compare the printed size with what
-  you expect and use `--units` to override it.
-- **STEP has been tried on the [NIST PMI test models](https://www.nist.gov/ctl/smart-connected-systems-division/smart-connected-manufacturing-systems-group/mbe-pmi-0)**,
-  which are single machined parts, not large assemblies.
-- **DWG needs an external converter**: [ODA File Converter](https://www.opendesign.com/guestfiles/oda_file_converter)
-  or LibreDWG's `dwg2dxf`, on `PATH`.
+It does not work for every design. Compare the printed size and any notes with what you expect.
+
+- **Reading drawings (PNG, JPG, WEBP, PDF) has never been tried against the real API**, only against
+  a stand-in, so nobody knows how well it reads. An AI model does the reading and can be wrong: check
+  every dimension in the generated spec, not only those under `assumptions`.
+- **Drawings are sent to Anthropic's API**, which needs a key and costs money per drawing. Do not use
+  this path for drawings you may not share. Everything else is converted on your machine.
+- **DWG needs an external converter** on `PATH`:
+  [ODA File Converter](https://www.opendesign.com/guestfiles/oda_file_converter) or LibreDWG's
+  `dwg2dxf`. DWG itself is not tested.
+- **Native CAD files** such as SolidWorks, Inventor, Revit, IFC and SketchUp are not read. Export STEP.
+- **DXF solids** are only read if all their faces are flat and without holes. Export others as STEP.
+  Text, hatches and external references are left out, and a note says so.
+- **Floor plans need `--walls`** and usually a layer selection. Doors and windows are not modelled, not
+  even the wall above them, see [Floor plans](#floor-plans).
+- **The units in a DXF can be wrong.** Use `--units` to override them.
 - **STL, OBJ and PLY are read as Z-up.** A file saved Y-up will lie on its side.
-- **Survey coordinates** far from 0,0 are recentred for DXF and DWG (the shift is printed and saved as
-  `origin` in the spec). Other formats are not, and lose precision; move them near 0,0 first.
+- **Not read, with an error:** glTF with Draco or meshopt compression, instancing or normalised
+  corners, and binary PLY that mixes triangles with larger faces.
+- **Other files are only read from the folder of the input or below it**, such as textures and glTF
+  buffers. A STEP assembly spread over several files loses the parts in the others, with a warning.
+- **STEP has been tried on the [NIST PMI test models](https://www.nist.gov/ctl/smart-connected-systems-division/smart-connected-manufacturing-systems-group/mbe-pmi-0)**,
+  which are single machined parts, not on large assemblies. IGES has only been tried on simple boxes.
+- **Models far from 0,0** (survey coordinates) are moved near it, because GLB would round them. The
+  shift is printed, and saved as `origin` in the spec (drawing units) or manifest (metres).
 - **The viewer loads three.js from cdn.jsdelivr.net**, so the browser needs access to it.
 - Models are for visualisation, not for fabrication or engineering checks.
 
@@ -66,18 +75,24 @@ convert the spec itself: `blueprint2glb convert out/drawing.spec.json -o out`. S
 
 | Input | Units | Parts |
 | --- | --- | --- |
-| STEP (`.step`, `.stp`) | from the file | names from the file |
+| STEP (`.step`, `.stp`), IGES (`.igs`, `.iges`) | from the file | names from the file |
+| 3MF | from the file, unless `--units` is given | names from the file |
 | STL, PLY | mm unless `--units` is given | usually one, named after the file |
 | OBJ | mm unless `--units` is given | one per object, else per group, else per material |
 | GLB, glTF | metres | names from the file |
-| DXF | from the file, else `--units` is required | `<layer>_<n>`, one per closed outline |
+| DXF, text or binary | from the file, else `--units` is required | `<layer>_<n>` |
 | DWG | as DXF | as DXF, after conversion |
 | PNG, JPG, WEBP, PDF | read from the drawing | tags read from the drawing |
 | Spec (`.json`) | `units` in the spec | `name` in the spec |
 
-For DXF and DWG, the height of a part is the entity's thickness, else `--height` (in drawing units),
-else 1 metre (2.4 metres with `--walls`). An outline inside another on the same layer, at the same level and height, becomes a
-hole.
+What becomes a part in a DXF or DWG:
+
+- **Closed outlines**, extruded upwards: circles, closed polylines, ellipses and splines, and lines
+  and arcs that join end to end. The height is the entity's thickness, else `--height` (in drawing
+  units), else 1 metre. An outline inside another on the same layer, at the same level and height,
+  becomes a hole.
+- **3D faces, meshes and flat-faced solids**, as they are. All 3D faces on a layer become one part. In
+  a drawing with 3D content, loose lines are taken for edges and left out. No spec is written for it.
 
 ### Floor plans
 
@@ -93,11 +108,12 @@ blueprint2glb convert plan.dxf --walls --layers "*wall*" --skip-layers "*footing
 `--layers` and `--skip-layers` take one or more patterns, ignore case, and also work without `--walls`.
 Put the input file before them.
 
-Two lines make a wall if they are on the same layer, parallel, and 50 to 400 mm apart. Walls are 2.4 m
+Two lines make a wall if they are on the same layer, parallel, and 50 to 400 mm apart. So do two arcs
+around the same centre. A polyline drawn 50 to 400 mm wide is a wall by itself. Walls are 2.4 m
 high unless `--height` is given (in drawing units). Walls that touch become one part, so a part can
 span several rooms. What to expect:
 
-- Curved walls, walls drawn as one line or one wide polyline, and faces on different layers are missed.
+- Walls drawn as one thin line, as full circles, or with their faces on different layers are missed.
 - Doors and windows become full-height gaps, with nothing above or below them. If their lines are on
   a selected layer, they may be filled in as wall instead.
 - Any other parallel lines 50 to 400 mm apart become walls too: counters, stairs, footings, frames.
@@ -127,7 +143,10 @@ Coordinates are Z-up, as on a plan. The GLB is converted to metres and Y-up, as 
 }
 ```
 
-- `units`: `mm`, `cm`, `m`, `in` or `ft`. Default `m`.
+- `units`: `mm`, `cm`, `dm`, `m`, `mil` (a thousandth of an inch), `in`, `ft`, `yd` or `us-ft` (the US
+  survey foot). Default `m`.
+- `type` can also be `mesh`, with `vertices` (`[x, y, z]` points) and `faces` (triangles of positions in
+  that list, counted from 0).
 - `name`: required and unique. Anything that must move or change colour needs its own part.
 - `axis` (default `z`), `holes`, `base` (default 0) and `color` are optional.
 

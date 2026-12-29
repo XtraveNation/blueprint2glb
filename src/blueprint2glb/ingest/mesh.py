@@ -5,19 +5,25 @@ Units and up axis, by format:
 - 3MF states its own units, which units overrides. It is Z-up.
 - STL, OBJ and PLY state neither. They are read as Z-up millimetres unless units is given.
 - GLB and glTF are Y-up metres by definition; units only corrects a file that breaks that rule.
+
+Files come from others, so nothing outside the folder of the input is ever read.
 """
 
 import io
+import json
 import re
 import sys
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+from urllib.parse import unquote
 
 import cascadio
+import mapbox_earcut
 import numpy as np
 import trimesh
+from PIL import Image
 
 from ..export import FAR
-from ..spec import UNITS, Z_UP_TO_Y_UP
+from ..spec import UNITS, Z_UP_TO_Y_UP, to_linear
 
 # Tessellation of curved STEP faces: 0.5 mm deviation, 0.25 rad per facet.
 STEP_TOLERANCE = {"tol_linear": 0.5, "tol_angular": 0.25}
@@ -33,6 +39,56 @@ UNITS_3MF = {
     "inch": 0.0254,
     "foot": 0.3048,
 }
+# glTF extensions that hold geometry which trimesh leaves out or fills with zeros.
+UNREAD_EXTENSIONS = {
+    "KHR_draco_mesh_compression",
+    "KHR_meshopt_compression",
+    "EXT_meshopt_compression",
+    "EXT_mesh_gpu_instancing",
+}
+TEXTURES = (
+    "image",
+    "baseColorTexture",
+    "metallicRoughnessTexture",
+    "normalTexture",
+    "occlusionTexture",
+    "emissiveTexture",
+)
+
+# Pillow passes these two on to Ghostscript and Windows: too risky for files from others.
+Image.init()
+Image.ID[:] = [kind for kind in Image.ID if kind not in {"EPS", "WMF"}]
+
+
+class _Neighbours(trimesh.resolvers.FilePathResolver):
+    """Finds the files that a model refers to, such as textures, but only in its own folder.
+
+    trimesh checks this too, but only after asking the system about the path. On Windows that can
+    already contact another computer.
+    """
+
+    def __init__(self, source):
+        super().__init__(source)
+        self.told = set()
+
+    def get(self, name):
+        # The path as written, as a glTF address, and the bare name for a path from another computer.
+        for text in (name, unquote(name), PureWindowsPath(name).name):
+            path = PureWindowsPath(text.strip())  # understands both kinds of slash
+            if path.anchor or ".." in path.parts:
+                continue
+            try:
+                found = self.absolute(path.as_posix())  # refuses links that lead out of the folder
+            except ValueError:
+                continue
+            if found.is_file():
+                return found.read_bytes()
+        if name not in self.told:
+            self.told.add(name)
+            print(
+                f"note: {self.file_name} refers to {name}, not found in its folder", file=sys.stderr
+            )
+        raise FileNotFoundError(f"{name} was not found in its folder")
 
 
 def load_mesh(path: Path, units: str | None = None) -> trimesh.Scene:
@@ -59,9 +115,9 @@ def load_mesh(path: Path, units: str | None = None) -> trimesh.Scene:
         elif suffix == ".stl":
             loaded = _load_stl(path)
         else:
-            if suffix == ".ply":
-                _check_ply(path)
-            loaded = _load(path)
+            if suffix in {".glb", ".gltf"}:
+                _check_gltf(path)
+            loaded = _load_ply(path) if suffix == ".ply" else _load(path)
         if suffix in {".glb", ".gltf"}:
             transform = _scale(units or "m")
         else:
@@ -77,13 +133,23 @@ def _load(path, data=None, **options):
     """Read a file, or data in its place."""
     source = path if data is None else io.BytesIO(data)
     try:
-        return trimesh.load_scene(source, **options)
+        return trimesh.load_scene(source, resolver=_Neighbours(path), **options)
     except Exception as error:  # trimesh raises whatever its parsers hit on a damaged file
         raise ValueError(f"could not read {path}: {error}") from error
 
 
 def _load_step(path):
     data = path.read_bytes()
+    others = re.findall(rb"DOCUMENT_FILE\s*\(\s*'([^']*\.ste?p)'", data, re.IGNORECASE)
+    if others:
+        names = ", ".join(sorted({name.decode("ascii", "replace") for name in others}))
+        print(
+            f"warning: {path.name} refers to other files, which are not read: {names}. Parts in "
+            "them are missing; export the assembly as one file",
+            file=sys.stderr,
+        )
+    # The CAD kernel would open these files, wherever they are.
+    data = re.sub(rb"DOCUMENT_FILE", b"IGNORED_FILE", data, flags=re.IGNORECASE)
     loaded = _tessellate(path, data)
     if any(_reach(mesh) > FAR for mesh in loaded.geometry.values()):
         _restore_far_parts(path, data, loaded)
@@ -157,17 +223,17 @@ def _load_obj(path):
         if re.search(rf"^{keyword} ", text, re.MULTILINE):
             options = {option: True, "group_material": False}
             break
-    if not re.search(r"^\s*f\s.*-\d", text, re.MULTILINE):
-        return _load(path, **options)
-    data = _absolute_indices(text).encode("utf-8", errors="surrogateescape")
-    resolver = trimesh.resolvers.FilePathResolver(path)  # finds the material file
-    return _load(path, data, file_type="obj", resolver=resolver, **options)
+    lines = text.replace("\\\n", " ").split("\n")
+    if re.search(r"^\s*f\s.*-\d", text, re.MULTILINE):
+        _absolute_indices(lines)
+    _split_concave_faces(lines)
+    data = "\n".join(lines).encode("utf-8", errors="surrogateescape")
+    return _load(path, data, file_type="obj", **options)
 
 
-def _absolute_indices(text):
+def _absolute_indices(lines):
     """Replace OBJ indices that count back from the latest vertex, which trimesh misreads."""
     count = {"v": 0, "vt": 0, "vn": 0}
-    lines = text.replace("\\\n", " ").split("\n")
     for number, line in enumerate(lines):
         keyword, *values = line.split() or [""]
         if keyword in count:
@@ -181,7 +247,51 @@ def _absolute_indices(text):
                 for corner in values
             ]
             lines[number] = " ".join(["f", *corners])
-    return "\n".join(lines)
+
+
+def _split_concave_faces(lines):
+    """Cut the concave faces of an OBJ into triangles, because trimesh cuts all faces as a fan."""
+    faces = {}
+    for number, line in enumerate(lines):
+        if line.lstrip().startswith("f") and len(corners := line.split()) > 4 and corners[0] == "f":
+            faces[number] = corners[1:]
+    if not faces:
+        return
+    try:
+        points = np.array([v.split()[1:4] for v in lines if v.split()[:1] == ["v"]], dtype=float)
+        polygons = [[int(corner.split("/")[0]) - 1 for corner in face] for face in faces.values()]
+        concave = _concave(points, polygons)
+    except (ValueError, IndexError):
+        return  # damaged: trimesh reports it
+    numbers = list(faces)
+    for index, triangles in concave.items():
+        corners = faces[numbers[index]]
+        lines[numbers[index]] = "\n".join(f"f {' '.join(corners[i] for i in t)}" for t in triangles)
+
+
+def _concave(points, polygons):
+    """Return {position in polygons: triangles as positions in that polygon} for concave ones."""
+    sizes = np.array([len(polygon) for polygon in polygons])
+    result = {}
+    for size in np.unique(sizes[sizes > 3]).tolist():
+        members = np.flatnonzero(sizes == size)
+        corners = points[np.array([polygons[i] for i in members], dtype=int)]
+        corners = corners - corners[:, :1]
+        edges = np.roll(corners, -1, axis=1) - corners
+        turns = np.cross(edges, np.roll(edges, -1, axis=1))
+        normals = np.cross(corners, np.roll(corners, -1, axis=1)).sum(axis=1)
+        bend = np.einsum("kij,kj->ki", turns, normals).min(axis=1)
+        for k in np.flatnonzero(bend < -1e-6 * (normals**2).sum(axis=1)).tolist():
+            axis = np.abs(normals[k]).argmax()  # look along it, so that the face is seen flat
+            flat = np.delete(corners[k], axis, axis=1)
+            ends = np.array([size], dtype=np.uint32)
+            triangles = mapbox_earcut.triangulate_float64(flat, ends).reshape(-1, 3).astype(int)
+            a, b, c = corners[k][triangles].swapaxes(0, 1)
+            if np.cross(b - a, c - a).sum(axis=0) @ normals[k] < 0:
+                triangles = triangles[:, ::-1]
+            if len(triangles):
+                result[int(members[k])] = triangles.tolist()
+    return result
 
 
 def _load_stl(path):
@@ -202,6 +312,58 @@ def _load_stl(path):
         # trimesh refuses files with something after the last triangle.
         return _load(path, data[: 84 + 50 * count], file_type="stl")
     return _load(path)
+
+
+def _load_ply(path):
+    _check_ply(path)
+    loaded = _load(path)
+    for mesh in loaded.geometry.values():
+        raw = mesh.metadata.pop("_ply_raw", {})
+        faces = _columns(raw.get("face", {}).get("data"))
+        polygons = next((faces[n] for n in ("vertex_indices", "vertex_index") if n in faces), [])
+        if getattr(polygons, "dtype", None) is not None and polygons.dtype.names:
+            polygons = polygons["f1"]  # binary: f0 is the number of corners
+        if not len(polygons) or max(map(len, polygons)) < 4:
+            continue
+        columns = _columns(raw["vertex"]["data"])
+        points = np.column_stack([columns[axis] for axis in "xyz"]).astype(float)
+        concave = _concave(points, polygons)
+        if not concave:
+            continue
+        triangles = []
+        for index, polygon in enumerate(polygons):
+            fan = [(0, i, i + 1) for i in range(1, len(polygon) - 1)]
+            triangles += [[polygon[i] for i in t] for t in concave.get(index, fan)]
+        # Only colours on the corners survive this.
+        colors = None
+        if mesh.visual.kind == "vertex" and "red" in columns:
+            colors = np.column_stack([columns[c] for c in ("red", "green", "blue")])
+        fixed = trimesh.Trimesh(points, triangles, vertex_colors=colors)
+        mesh.vertices, mesh.faces, mesh.visual = fixed.vertices, fixed.faces, fixed.visual
+    return loaded
+
+
+def _columns(data):
+    names = data if isinstance(data, dict) else getattr(getattr(data, "dtype", None), "names", None)
+    return {name: data[name] for name in names or ()}
+
+
+def _check_gltf(path):
+    """Refuse what trimesh would read as a wrong model without a word."""
+    data = path.read_bytes()
+    if data[:4] == b"glTF":  # binary: a 12 byte header, then the JSON after its length and type
+        data = data[20 : 20 + int.from_bytes(data[12:16], "little")]
+    try:
+        tree = json.loads(data)
+        unread = ", ".join(sorted(UNREAD_EXTENSIONS.intersection(tree.get("extensionsUsed", []))))
+        pieces = [piece for mesh in tree.get("meshes", []) for piece in mesh["primitives"]]
+        corners = [piece["attributes"]["POSITION"] for piece in pieces]
+        if any(tree["accessors"][index].get("normalized") for index in corners):
+            unread = "KHR_mesh_quantization with normalized corners"  # read without their scale
+    except (ValueError, LookupError, TypeError, AttributeError):
+        return  # damaged: trimesh reports it
+    if unread:
+        raise ValueError(f"could not read {path}: it uses {unread}; export it without that")
 
 
 def _check_ply(path):
@@ -240,13 +402,10 @@ def _named_scene(loaded, transform, path):
         if np.array_equal(mesh.vertices, mesh.vertices.astype(np.float32)):
             step = np.spacing(np.float32(_reach(mesh)))
             coarsest = max(coarsest, step * np.linalg.norm((transform @ matrix)[:3, 0]))
-        if not mesh.visual.defined:
-            # Without a material, glTF viewers fall back to bare metal, which renders almost black.
-            mesh.visual = trimesh.visual.TextureVisuals(
-                material=trimesh.visual.material.PBRMaterial(
-                    baseColorFactor=[82, 95, 108, 255], metallicFactor=0.2, roughnessFactor=0.7
-                )
-            )
+        if not hasattr(mesh.visual, "material"):
+            _add_material(mesh, path)
+        elif geometry not in scene.geometry:
+            _drop_damaged_textures(mesh.visual.material, path)
         name = node
         if node in unnamed:
             name = path.stem
@@ -263,3 +422,31 @@ def _named_scene(loaded, transform, path):
             file=sys.stderr,
         )
     return scene
+
+
+def _add_material(mesh, path):
+    """Without a material, glTF viewers fall back to bare metal, which renders almost black."""
+    colors = mesh.visual.vertex_colors if mesh.visual.defined else None
+    base = [82, 95, 108, 255] if colors is None else [255, 255, 255, 255]
+    mesh.visual = trimesh.visual.TextureVisuals(
+        material=trimesh.visual.material.PBRMaterial(
+            baseColorFactor=base, metallicFactor=0.2, roughnessFactor=0.7
+        )
+    )
+    if colors is not None:
+        colors = np.array(colors)
+        if path.suffix.lower() not in {".glb", ".gltf"}:
+            colors[:, :3] = to_linear(colors[:, :3])
+        mesh.visual.vertex_attributes["color"] = colors
+
+
+def _drop_damaged_textures(material, path):
+    for name in TEXTURES:
+        image = getattr(material, name, None)
+        if image is None:
+            continue
+        try:
+            image.load()
+        except (OSError, SyntaxError, ValueError) as error:
+            setattr(material, name, None)
+            print(f"note: {path.name}: left out a damaged texture ({error})", file=sys.stderr)

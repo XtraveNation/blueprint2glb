@@ -4,7 +4,8 @@ Closed outlines (polylines, circles, ellipses, splines) are extruded upwards fro
 A lone circle becomes a cylinder. An outline inside another on the same layer, at the same
 elevation and height, is a hole in it. Parts are named <layer>_<n>. 3D content is read by dxf3d.py.
 
-Loose lines, arcs and open polylines on one layer count as an outline where they join end to end.
+Loose lines, arcs and open polylines on one layer count as an outline where they join end to end,
+unless the drawing also has 3D content: then they are taken for its edges.
 
 With walls=True, pairs of parallel lines or concentric arcs, and polylines as wide as a wall, are
 extruded as walls instead, and nothing else is.
@@ -26,6 +27,7 @@ import numpy as np
 import shapely
 from ezdxf import recover
 from ezdxf.addons import odafc
+from ezdxf.audit import AuditError
 from ezdxf.entities import LWPolyline, Spline
 from ezdxf.lldxf.const import DXFError
 from ezdxf.lldxf.tags import Tags
@@ -117,6 +119,9 @@ def load_dxf(
         )
 
     for key, pieces in loose.items():
+        if surfaces:
+            skipped.update(what for _, what in pieces.values())
+            continue
         polygons, left = _join_loose(list(pieces.values()), JOIN_GAP / UNITS[units])
         if polygons:
             groups.setdefault(key, []).extend((polygon, None) for polygon in polygons)
@@ -201,9 +206,13 @@ def _read_dxf(path):
     try:
         if is_binary_dxf_file(path):
             return _read_binary_dxf(path)
-        return recover.readfile(path)[0]
+        doc, audit = recover.readfile(path)
     except DXFError as error:
         raise ValueError(f"could not read {path.name}: {error}") from error
+    lost = sum(fix.code == AuditError.UNDEFINED_BLOCK for fix in audit.fixes)
+    if lost:
+        print(f"warning: {path.name}: {lost} INSERT of a missing block", file=sys.stderr)
+    return doc
 
 
 def _read_binary_dxf(path):
@@ -252,11 +261,22 @@ def _entities(doc, container, parent_layer, skipped):
         style = doc.layers.get(layer) if layer in doc.layers else None
         if style and (style.is_off() or style.is_frozen()):
             skipped["on hidden layers"] += 1
+        elif entity.dxf.get("invisible"):  # such as the unused variants of a dynamic block
+            skipped["invisible"] += 1
+        elif entity.dxftype() == "INSERT" and _is_unbound(entity.block()):
+            skipped["INSERT of an external reference"] += 1
         elif entity.dxftype() == "INSERT":
             for insert in entity.multi_insert() if entity.mcount > 1 else [entity]:
                 yield from _entities(doc, insert.virtual_entities(), layer, skipped)
         else:
             yield entity, layer
+
+
+def _is_unbound(block):
+    """An external reference has content only if it was bound to the drawing."""
+    if block is None or len(block):
+        return False
+    return block.block.is_xref or block.block.is_xref_overlay
 
 
 def _add_outline(entity, layer, default_height, groups, loose):

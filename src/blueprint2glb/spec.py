@@ -136,10 +136,10 @@ def _mesh(part, label):
 BUILDERS = {"box": _box, "cylinder": _cylinder, "extrude": _extrude, "pipe": _pipe, "mesh": _mesh}
 
 
-def _linear(byte):
-    """Convert an sRGB channel to linear, which is what glTF's baseColorFactor holds."""
-    c = byte / 255
-    return round(255 * (c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4))
+def to_linear(srgb):
+    """Convert 0-255 sRGB channels to linear, which is what glTF's colours hold."""
+    c = np.asarray(srgb) / 255
+    return np.round(255 * np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4))
 
 
 def _rgba(color, label):
@@ -147,7 +147,7 @@ def _rgba(color, label):
     try:
         if len(text) != 6:
             raise ValueError
-        return [_linear(int(text[i : i + 2], 16)) for i in (0, 2, 4)] + [255]
+        return [int(to_linear(int(text[i : i + 2], 16))) for i in (0, 2, 4)] + [255]
     except ValueError:
         raise SpecError(f"{label} color must look like #rrggbb, got {color!r}") from None
 

@@ -1,10 +1,12 @@
 import io
+import json
 
 import numpy as np
 import pytest
 import trimesh
 from cases import corners, write_iges
-from step_fixture import write_step
+from PIL import Image
+from step_fixture import refer_to, write_step
 
 from blueprint2glb.ingest.mesh import load_mesh
 
@@ -151,3 +153,129 @@ def test_iges_names_and_units(tmp_path):
     np.testing.assert_allclose(parts["tank"], BOX_IN_METRES, atol=1e-6)
     with pytest.raises(ValueError, match="states its own units"):
         load_mesh(path, units="mm")
+
+
+TRIANGLE = "v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\nusemtl m\nf 1/1 2/2 3/3\n"
+
+
+def exported_textures(scene):
+    scene = trimesh.load_scene(io.BytesIO(scene.export(file_type="glb")), file_type="glb")
+    return [mesh.visual.material.baseColorTexture for mesh in scene.geometry.values()]
+
+
+@pytest.fixture
+def model(tmp_path):
+    """A folder with a texture in it, and a private image beside it."""
+    (tmp_path / "in" / "tex").mkdir(parents=True)
+    Image.new("RGB", (8, 8), (200, 0, 0)).save(tmp_path / "in" / "tex" / "red.png")
+    Image.new("RGB", (16, 16)).save(tmp_path / "private.png")
+    return tmp_path / "in" / "a.obj"
+
+
+@pytest.mark.parametrize("name", ["tex/red.png", r"tex\red.png"])
+def test_a_texture_in_the_folder_is_kept(model, name):
+    model.with_suffix(".mtl").write_text(f"newmtl m\nmap_Kd {name}\n")
+    model.write_text("mtllib a.mtl\n" + TRIANGLE)
+    (texture,) = exported_textures(load_mesh(model))
+    assert texture.size == (8, 8)
+
+
+def outside(folder):
+    private = folder.parent / "private.png"
+    return ["../private.png", r"..\private.png", "tex/../../private.png", str(private)]
+
+
+@pytest.mark.parametrize("index", range(4))
+def test_files_outside_the_folder_are_not_read(model, capsys, index):
+    name = outside(model.parent)[index]
+    model.with_suffix(".mtl").write_text(f"newmtl m\nmap_Kd {name}\n")
+    model.write_text("mtllib a.mtl\n" + TRIANGLE)
+    assert exported_textures(load_mesh(model)) == [None]
+    assert "private.png, not found in its folder" in capsys.readouterr().err
+
+    mesh = trimesh.load_mesh(io.StringIO(TRIANGLE), file_type="obj")
+    mesh.visual.material = trimesh.visual.material.PBRMaterial(
+        baseColorTexture=Image.new("RGB", (4, 4))
+    )
+    files = trimesh.Scene(mesh).export(file_type="gltf")
+    tree = json.loads(files["model.gltf"])
+    tree["images"] = [{"uri": name}]
+    files["model.gltf"] = json.dumps(tree).encode()
+    for file, data in files.items():
+        (model.parent / file).write_bytes(data)
+    assert exported_textures(load_mesh(model.parent / "model.gltf")) == [None]
+
+
+def test_a_network_path_is_not_even_looked_up(model, monkeypatch):
+    """Windows would sign in to that computer."""
+    asked = []
+    absolute = trimesh.resolvers.FilePathResolver.absolute
+    monkeypatch.setattr(
+        trimesh.resolvers.FilePathResolver,
+        "absolute",
+        lambda self, name: asked.append(name) or absolute(self, name),
+    )
+    model.write_text(r"mtllib \\evil.example\share\a.mtl" + "\n" + TRIANGLE)
+    load_mesh(model)
+    assert set(asked) == {"a.mtl"}
+
+
+def test_a_link_out_of_the_folder_is_not_followed(model):
+    link = model.parent / "link.png"
+    try:
+        link.symlink_to(model.parent.parent / "private.png")
+    except OSError:
+        pytest.skip("this account may not create links")
+    model.with_suffix(".mtl").write_text("newmtl m\nmap_Kd link.png\n")
+    model.write_text("mtllib a.mtl\n" + TRIANGLE)
+    assert exported_textures(load_mesh(model)) == [None]
+
+
+def test_postscript_textures_are_not_run(model):
+    (model.parent / "a.eps").write_bytes(b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 9 9\n")
+    model.with_suffix(".mtl").write_text("newmtl m\nmap_Kd a.eps\n")
+    model.write_text("mtllib a.mtl\n" + TRIANGLE)
+    assert exported_textures(load_mesh(model)) == [None]
+
+
+def test_step_files_do_not_open_others(tmp_path, capfd):
+    other = write_step(tmp_path / "other.step", [("secret", (9, 9, 9), [(0, 0, 0)])])
+    path = refer_to(write_step(tmp_path / "a.step", [("tank", (1, 2, 3), [(0, 0, 0)])]), other)
+    assert set(load_mesh(path).graph.nodes_geometry) == {"tank"}
+    said = capfd.readouterr()
+    assert "other.step. Parts in them are missing" in said.err
+    assert "secret" not in said.out + said.err
+
+
+def test_vertex_colours_are_linear_and_not_metal(tmp_path):
+    box = BOX.copy()
+    box.visual.vertex_colors = [255, 128, 0, 255]
+    box.export(tmp_path / "a.ply")
+    data = load_mesh(tmp_path / "a.ply").export(file_type="glb")
+    assert b'"metallicFactor":0.2' in data
+    (mesh,) = trimesh.load_scene(io.BytesIO(data), file_type="glb").geometry.values()
+    colors = mesh.visual.vertex_attributes["color"]
+    assert np.unique(colors, axis=0).tolist() == [[255, 55, 0, 255]]  # 128 is 21.6 % of the light
+
+
+@pytest.mark.parametrize("encoding", ["ascii", "binary_little_endian"])
+def test_concave_ply_faces_with_colours(tmp_path, encoding):
+    """Two arrow heads of 1 m2, one starting at its notch. As a fan, the other would cover 3 m2."""
+    points = [(0, 2), (1, 1), (0, 0), (2, 1)]
+    faces = [(0, 1, 2, 3), (1, 2, 3, 0)]
+    head = (
+        f"ply\nformat {encoding} 1.0\nelement vertex 4\nproperty float x\nproperty float y\n"
+        "property float z\nproperty uchar red\nproperty uchar green\nproperty uchar blue\n"
+        "element face 2\nproperty list uchar int vertex_indices\nend_header\n"
+    )
+    if encoding == "ascii":
+        rows = [f"{x} {y} 0 255 0 0" for x, y in points]
+        rows += [" ".join(map(str, (len(f), *f))) for f in faces]
+        body = ("\n".join(rows) + "\n").encode()
+    else:
+        body = b"".join(np.array([x, y, 0], "<f4").tobytes() + b"\xff\0\0" for x, y in points)
+        body += b"".join(bytes([len(f)]) + np.array(f, "<i4").tobytes() for f in faces)
+    (tmp_path / "a.ply").write_bytes(head.encode() + body)
+    (mesh,) = load_mesh(tmp_path / "a.ply", units="m").geometry.values()
+    assert mesh.area == pytest.approx(2)
+    assert mesh.visual.vertex_attributes["color"][0].tolist() == [255, 0, 0, 255]

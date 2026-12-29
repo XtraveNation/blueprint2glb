@@ -20,6 +20,8 @@ MEDIA_TYPES = {
 # Claude API limits on the base64 text: 10 MB per image, 128 MB per whole request.
 MAX_IMAGE = 10_000_000
 MAX_PDF = 120_000_000
+# Without mil, a thousandth of an inch, because many people write "mil" for millimetre.
+DRAWING_UNITS = [unit for unit in UNITS if unit != "mil"]
 
 PROMPT = """\
 You turn engineering drawings into a 3D scene spec, returned as JSON.
@@ -74,7 +76,7 @@ _POINT = {"type": "array", "items": _NUMBER}
 _POINTS = {"type": "array", "items": _POINT}
 SCHEMA = _object(
     {
-        "units": {"type": "string", "enum": list(UNITS)},
+        "units": {"type": "string", "enum": DRAWING_UNITS},
         "parts": {
             "type": "array",
             "items": {

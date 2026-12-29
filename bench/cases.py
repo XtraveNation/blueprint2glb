@@ -22,9 +22,10 @@ import numpy as np
 import trimesh
 from ezdxf.acis import api as acis
 from ezdxf.render import forms
+from PIL import Image
 
 sys.path.append(str(Path(__file__).parent.parent / "tests"))
-from step_fixture import FACES, UNIT_LINES, write_step
+from step_fixture import FACES, UNIT_LINES, refer_to, write_step
 
 CASES = []
 
@@ -157,6 +158,20 @@ def _(folder):
     return path
 
 
+@case(
+    "step-external-file",
+    "supported",
+    names={"tank"},
+    size=SIZE,
+    says=r"warning: a\.step refers to other files, .*secret\.step",
+)
+def _(folder):
+    """The CAD kernel would open the other file, which anyone could name in a STEP file."""
+    (folder / "elsewhere").mkdir()
+    secret = write_step(folder / "elsewhere" / "secret.step", [("secret", (9, 9, 9), [(0, 0, 0)])])
+    return refer_to(write_step(folder / "a.step", [("tank", BOUNDS[1], [(0, 0, 0)])]), secret)
+
+
 # --- IGES
 
 
@@ -276,11 +291,69 @@ def _(folder):
     return obj_objects(folder, relative=True)
 
 
-@case("obj-texture-coordinates", "backlog", "--units", "m", size=(1, 1, 0), parts=1)
+@case("obj-texture-coordinates", "supported", "--units", "m", size=(1, 1, 0), parts=1)
 def _(folder):
     """A triangle with texture coordinates, but no material."""
     corners = "v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\n"
     (folder / "a.obj").write_text(corners + "f 1/1 2/2 3/3\n")
+    return folder / "a.obj"
+
+
+# An L of 4 x 4 m with legs 1 m wide, listed from a corner that does not see all others.
+ELL = [(4, 1), (1, 1), (1, 4), (0, 4), (0, 0), (4, 0)]
+
+
+@case("obj-concave-faces", "supported", "--units", "m", size=(4, 4, 1), volume=7, area=2 * 7 + 16)
+def _(folder):
+    """The L, 1 m high. Cut as a fan, its top covers ground outside the outline."""
+    text = "".join(f"v {x} {y} {z}\n" for z in (0, 1) for x, y in ELL)
+    text += "f 1 6 5 4 3 2\nf 7 8 9 10 11 12\n"
+    text += "".join(f"f {i + 1} {(i + 1) % 6 + 1} {(i + 1) % 6 + 7} {i + 7}\n" for i in range(6))
+    (folder / "a.obj").write_text(text)
+    return folder / "a.obj"
+
+
+@case("ply-concave-face", "supported", "--units", "m", size=(4, 4, 0), area=7)
+def _(folder):
+    points = "".join(f"{x} {y} 0\n" for x, y in ELL)
+    (folder / "a.ply").write_text(
+        "ply\nformat ascii 1.0\nelement vertex 6\nproperty float x\nproperty float y\n"
+        "property float z\nelement face 1\nproperty list uchar int vertex_indices\nend_header\n"
+        f"{points}6 0 1 2 3 4 5\n"
+    )
+    return folder / "a.ply"
+
+
+@case("ply-binary-mixed-faces", "backlog", "--units", "m", size=(2, 1, 0), area=1.5)
+def _(folder):
+    """A square and a triangle, as modelling programs write them."""
+    points = np.array([(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (2, 0, 0)], "<f4").tobytes()
+    faces = [(0, 1, 2, 3), (1, 4, 2)]
+    head = (
+        "ply\nformat binary_little_endian 1.0\nelement vertex 5\nproperty float x\n"
+        "property float y\nproperty float z\nelement face 2\n"
+        "property list uchar int vertex_indices\nend_header\n"
+    )
+    body = b"".join(bytes([len(f)]) + np.array(f, "<i4").tobytes() for f in faces)
+    (folder / "a.ply").write_bytes(head.encode() + points + body)
+    return folder / "a.ply"
+
+
+@case(
+    "obj-damaged-texture",
+    "supported",
+    "--units",
+    "m",
+    size=(1, 1, 0),
+    says="note: a.obj: left out a damaged texture",
+)
+def _(folder):
+    noise = np.random.default_rng(0).integers(0, 255, (99, 99, 3), dtype=np.uint8)
+    Image.fromarray(noise).save(folder / "a.png")
+    (folder / "a.png").write_bytes((folder / "a.png").read_bytes()[:9000])
+    (folder / "a.mtl").write_text("newmtl m\nmap_Kd a.png\n")
+    corners = "v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\n"
+    (folder / "a.obj").write_text(f"mtllib a.mtl\n{corners}usemtl m\nf 1/1 2/2 3/3\n")
     return folder / "a.obj"
 
 
@@ -335,6 +408,73 @@ def _(folder):
     for name, data in gltf_scene().export(file_type="gltf").items():
         (folder / name).write_bytes(data)
     return folder / "model.gltf"
+
+
+def edit_gltf(folder, change):
+    """The usual glTF, after change(its JSON, its other files)."""
+    files = gltf_scene().export(file_type="gltf")
+    tree = json.loads(files.pop("model.gltf"))
+    change(tree, files)
+    for name, data in files.items():
+        (folder / name).write_bytes(data)
+    (folder / "a.gltf").write_text(json.dumps(tree))
+    return folder / "a.gltf"
+
+
+@case("gltf-spaces-in-file-names", "supported", **GLTF_EXPECT)
+def _(folder):
+    """The names are addresses, so a space is written as %20."""
+
+    def rename(tree, files):
+        for index, buffer in enumerate(tree["buffers"]):
+            files[f"my model {index}.bin"] = files.pop(buffer["uri"])
+            buffer["uri"] = f"my%20model%20{index}.bin"
+
+    return edit_gltf(folder, rename)
+
+
+@case("gltf-file-outside-folder", "supported", error="a.gltf.*not found in its folder")
+def _(folder):
+    def move(tree, files):
+        (folder / "secret.bin").write_bytes(files.pop(tree["buffers"][0]["uri"]))
+        tree["buffers"][0]["uri"] = "../secret.bin"
+
+    (folder / "in").mkdir()
+    return edit_gltf(folder / "in", move)
+
+
+@case("gltf-compressed", "supported", error="a.gltf.*KHR_draco_mesh_compression")
+def _(folder):
+    """Its corners are in a form that trimesh reads as zeros."""
+
+    def compress(tree, files):
+        name = "KHR_draco_mesh_compression"
+        tree["extensionsUsed"] = tree["extensionsRequired"] = [name]
+        for accessor in tree["accessors"]:
+            accessor.pop("bufferView")
+        for mesh in tree["meshes"]:
+            for piece in mesh["primitives"]:
+                piece["extensions"] = {name: {"bufferView": 0, "attributes": {"POSITION": 0}}}
+
+    return edit_gltf(folder, compress)
+
+
+@case("gltf-normalized-corners", "supported", error="a.gltf.*normalized")
+def _(folder):
+    """What glTF optimisers write: 16-bit corners, where 32767 stands for 1."""
+
+    def quantize(tree, files):
+        points = np.array([[0, 0, 0, 0], [32767, 0, 0, 0], [0, 32767, 0, 0]], "<i2")
+        files["points.bin"] = points.tobytes()
+        tree["extensionsUsed"] = tree["extensionsRequired"] = ["KHR_mesh_quantization"]
+        tree["buffers"] = [{"uri": "points.bin", "byteLength": 24}]
+        tree["bufferViews"] = [{"buffer": 0, "byteLength": 24, "byteStride": 8}]
+        accessor = {"bufferView": 0, "componentType": 5122, "count": 3, "type": "VEC3"}
+        tree["accessors"] = [{**accessor, "normalized": True}]
+        for mesh in tree["meshes"]:
+            mesh["primitives"] = [{"attributes": {"POSITION": 0}}]
+
+    return edit_gltf(folder, quantize)
 
 
 def write_3mf(path, unit, scale):
@@ -432,6 +572,38 @@ def _(doc, space):
     space.add_arc((0, 20), 20, 90, 270)
     space.add_line((0, 40), (100, 40))
     space.add_arc((100, 20), 20, 270, 90)
+
+
+@dxf("dxf-survey-loose-lines", "supported", "--height", "10", **SLOT)
+def _(doc, space):
+    x, y = 5e8, 6e9
+    space.add_line((x, y), (x + 100, y))
+    space.add_arc((x, y + 20), 20, 90, 270)
+    space.add_line((x, y + 40), (x + 100, y + 40))
+    space.add_arc((x + 100, y + 20), 20, 270, 90)
+
+
+@dxf("dxf-invisible", "supported", "--height", "300", says="1 invisible", **BOX)
+def _(doc, space):
+    """A dynamic block keeps the variants that are not chosen as invisible entities."""
+    block = doc.blocks.new("B")
+    block.add_lwpolyline(rect(0, 0, 100, 200), close=True)
+    block.add_lwpolyline(rect(0, 0, 900, 200), close=True, dxfattribs={"invisible": 1})
+    space.add_blockref("B", (0, 0))
+
+
+@dxf("dxf-external-reference", "supported", "--height", "300", says="1 INSERT", **BOX)
+def _(doc, space):
+    """The other drawing is not read, but the user must hear that it is missing."""
+    space.add_lwpolyline(rect(0, 0, 100, 200), close=True)
+    doc.add_xref_def("other.dxf", "OTHER")
+    space.add_blockref("OTHER", (0, 0))
+
+
+@dxf("dxf-missing-block", "supported", "--height", "300", says="1 INSERT", **BOX)
+def _(doc, space):
+    space.add_lwpolyline(rect(0, 0, 100, 200), close=True)
+    space.add_blockref("LOST", (0, 0))
 
 
 @dxf("dxf-loose-lines-near-misses", "supported", "--height", "300", **BOX)
@@ -576,6 +748,17 @@ def _(doc, space):
         space.add_3dface(list(face))
 
 
+@dxf("dxf-3dface-with-edges", "supported", says="8 LINE", **BOX)
+def _(doc, space):
+    """The edges are drawn as lines too. The rectangles they form are not outlines to extrude."""
+    for face in cube().faces_as_vertices():
+        space.add_3dface(list(face))
+    points = corners(100, 200, 300)
+    for i in range(4):
+        for a, b in ((i, (i + 1) % 4), (i + 4, (i + 1) % 4 + 4), (i, i + 4)):
+            space.add_line(points[a], points[b])
+
+
 @dxf("dxf-mesh", "supported", **BOX)
 def _(doc, space):
     cube().render_mesh(space)
@@ -661,6 +844,12 @@ def _(doc, space):
         space.add_arc((0, 0), radius, 0, 90, dxfattribs={"layer": "A-WALL"})
     space.add_line((3000, 0), (3100, 0), dxfattribs={"layer": "A-WALL"})
     space.add_line((0, 3000), (0, 3100), dxfattribs={"layer": "A-WALL"})
+
+
+@dxf("walls-curved-survey", "supported", "--walls", size=(3.1, 3.1, 2.4))
+def _(doc, space):
+    for radius in (3000, 3100):
+        space.add_arc((5e8, 6e9), radius, 0, 90)
 
 
 @dxf("walls-wide-polyline", "supported", "--walls", size=(4, 0.1, 2.4), volume=4 * 0.1 * 2.4)

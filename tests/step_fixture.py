@@ -1,5 +1,7 @@
 """Writes a tiny STEP assembly: boxes placed under named products. No CAD kernel needed."""
 
+import re
+
 UNIT_LINES = {
     "mm": "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))",
     "m": "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT($,.METRE.))",
@@ -100,4 +102,25 @@ def write_step(path, boxes, unit="mm"):
         "FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));\nENDSEC;\nDATA;\n"
     )
     path.write_text(header + "\n".join(lines) + "\nENDSEC;\nEND-ISO-10303-21;\n", encoding="ascii")
+    return path
+
+
+def refer_to(path, other):
+    """Say that the first product in a STEP file is defined in another file."""
+    text = path.read_text(encoding="ascii")
+    product = re.search(r"(#\d+)=PRODUCT_DEFINITION\('design'", text)[1]
+    lines = [
+        f"#9001=DOCUMENT_FILE('{other.as_posix()}','',$,#9002,'',$);",
+        "#9002=DOCUMENT_TYPE('');",
+        f"#9003=APPLIED_EXTERNAL_IDENTIFICATION_ASSIGNMENT('{other.as_posix()}',#9004,#9005,(#9001));",
+        "#9004=IDENTIFICATION_ROLE('external document id and location',$);",
+        "#9005=EXTERNAL_SOURCE(IDENTIFIER(''));",
+        f"#9006=APPLIED_DOCUMENT_REFERENCE(#9001,'',({product}));",
+        "#9007=ROLE_ASSOCIATION(#9008,#9006);",
+        "#9008=OBJECT_ROLE('mandatory','');",
+        "#9009=DOCUMENT_REPRESENTATION_TYPE('digital',#9001);",
+        "#9010=PROPERTY_DEFINITION('external definition','',#9001);",
+    ]
+    end = "ENDSEC;\nEND-ISO"
+    path.write_text(text.replace(end, "\n".join([*lines, end])), encoding="ascii")
     return path

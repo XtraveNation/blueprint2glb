@@ -43,7 +43,8 @@ def judge(expect, code, stderr, meshes):
     """Compare one conversion with what is expected of it. Return a list of problems.
 
     size is (plan x, plan y, height) and volume a total, in metres. GLB is Y-up. error is a regular
-    expression for the printed message, and means that the conversion must fail.
+    expression for the printed message, and means that the conversion must fail. says is one for a note
+    or warning that must come with the model. area is the total surface, which shows overlapping faces.
     """
     last = (stderr.strip().splitlines() or ["no message"])[-1]
     if "Traceback" in stderr:
@@ -74,6 +75,12 @@ def judge(expect, code, stderr, meshes):
             problems.append(f"not watertight: {', '.join(leaky)}")
         elif not np.isclose(volume, expect["volume"], rtol=0.01):
             problems.append(f"volume {volume:.4g}, not {expect['volume']:.4g}")
+    if "area" in expect:
+        area = sum(mesh.area for mesh in meshes.values())
+        if not np.isclose(area, expect["area"], rtol=0.01):
+            problems.append(f"surface {area:.4g} m2, not {expect['area']:.4g}")
+    if "says" in expect and not re.search(expect["says"], stderr):
+        problems.append(f"no message like {expect['says']!r}")
     for height, area in expect.get("sections", {}).items():
         cuts = [
             m.section(plane_origin=[0, height, 0], plane_normal=[0, 1, 0]) for m in meshes.values()
