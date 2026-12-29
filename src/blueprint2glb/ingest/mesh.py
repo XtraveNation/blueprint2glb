@@ -1,7 +1,8 @@
-"""Load STEP, STL, OBJ, PLY and glTF files as a scene in metres, Y-up.
+"""Load STEP, IGES, 3MF, STL, OBJ, PLY and glTF files as a scene in metres, Y-up.
 
 Units and up axis, by format:
-- STEP states its own units. It is Z-up.
+- STEP and IGES state their own units. They are Z-up.
+- 3MF states its own units, which units overrides. It is Z-up.
 - STL, OBJ and PLY state neither. They are read as Z-up millimetres unless units is given.
 - GLB and glTF are Y-up metres by definition; units only corrects a file that breaks that rule.
 """
@@ -24,6 +25,14 @@ STEP_TOLERANCE = {"tol_linear": 0.5, "tol_angular": 0.25}
 STEP_POINT = re.compile(
     rb"(CARTESIAN_POINT\s*\(\s*'(?:[^']|'')*'\s*,\s*\()([^(),]+,[^(),]+,[^(),]+)(\)\s*\))"
 )
+UNITS_3MF = {
+    "micron": 1e-6,
+    "millimeter": 0.001,
+    "centimeter": 0.01,
+    "meter": 1.0,
+    "inch": 0.0254,
+    "foot": 0.3048,
+}
 
 
 def load_mesh(path: Path, units: str | None = None) -> trimesh.Scene:
@@ -36,6 +45,14 @@ def load_mesh(path: Path, units: str | None = None) -> trimesh.Scene:
             raise ValueError("a STEP file states its own units; convert it without --units")
         # cascadio scales to metres but leaves the model Z-up.
         loaded, transform = _load_step(path), Z_UP_TO_Y_UP
+    elif suffix in {".igs", ".iges"}:
+        if units:
+            raise ValueError("an IGES file states its own units; convert it without --units")
+        # cascadio converts to millimetres and leaves the model Z-up.
+        loaded, transform = _load_iges(path), Z_UP_TO_Y_UP @ _scale("mm")
+    elif suffix == ".3mf":
+        loaded = _load(path)
+        transform = Z_UP_TO_Y_UP @ (_scale(units) if units else _scale_3mf(loaded))
     else:
         if suffix == ".obj":
             loaded = _load_obj(path)
@@ -114,6 +131,24 @@ def _restore_far_parts(path, data, loaded):
         loaded.geometry[name] = better
 
 
+def _load_iges(path):
+    data = path.read_bytes()
+    # The last line has a T in column 73. Without it the file was cut short, and faces are missing.
+    if data.rstrip().rpartition(b"\n")[2][72:73] != b"T":
+        raise ValueError(f"could not read {path}: not a complete IGES file")
+    glb = cascadio.to_glb_bytes(data, cascadio.FileType.IGES, **STEP_TOLERANCE)
+    if not glb:
+        raise ValueError(f"could not read {path}: no surfaces in this IGES file")
+    return _load(path, glb, file_type="glb")
+
+
+def _scale_3mf(loaded):
+    stated = {mesh.metadata.get("units") for mesh in loaded.geometry.values()}
+    # trimesh says "millimeters" when the file states nothing, which means millimetres in 3MF.
+    factor = UNITS_3MF.get(stated.pop() if stated else None, 0.001)
+    return np.diag([factor] * 3 + [1.0])
+
+
 def _load_obj(path):
     """One part per object, else per group, else per material (trimesh's default)."""
     text = path.read_text(encoding="utf-8", errors="surrogateescape")
@@ -190,10 +225,12 @@ def _named_scene(loaded, transform, path):
     ]
     if not nodes:
         raise ValueError(f"{path} contains no surfaces to convert")
-    # trimesh uses the file name or "geometry_N", and STEP readers "=>[0:1:1:2]", for unnamed parts.
-    unnamed = {
-        n for n in nodes if n == path.name or re.fullmatch(r"(geometry_\d+|=>\[[\d:]+\])(_\d+)?", n)
-    }
+    # trimesh uses the file name or "geometry_N", STEP readers "=>[0:1:1:2]", and the IGES reader the
+    # kind of shape, for unnamed parts.
+    placeholder = r"geometry_\d+|=>\[[\d:]+\]"
+    if path.suffix.lower() in {".igs", ".iges"}:
+        placeholder += "|SOLID|SHELL|FACE|COMPOUND"
+    unnamed = {n for n in nodes if n == path.name or re.fullmatch(rf"({placeholder})(_\d+)?", n)}
     taken = set(nodes) - unnamed
     count = 0
     coarsest = 0

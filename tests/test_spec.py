@@ -64,7 +64,7 @@ BOX = {"name": "a", "type": "box", "center": [0, 0, 0], "size": [1, 1, 1]}
     "spec, message",
     [
         ({"parts": []}, "non-empty 'parts'"),
-        ({"units": "yd", "parts": [BOX]}, "units must be one of"),
+        ({"units": "furlong", "parts": [BOX]}, "units must be one of"),
         ({"parts": [BOX, BOX]}, "'a' is used twice"),
         ({"parts": [{"type": "box"}]}, "part 0 needs a name"),
         ({"parts": [{**BOX, "type": "blob"}]}, "part 'a' type must be"),

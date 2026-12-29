@@ -1,13 +1,14 @@
 """The scene spec: the editable JSON that sits between a drawing and the 3D model.
 
 {
-  "units": "mm" | "cm" | "m" | "in" | "ft",
+  "units": "mm" | "cm" | "dm" | "m" | "mil" | "in" | "ft" | "yd" | "us-ft",
   "parts": [
     {"name": "tank1", "type": "cylinder", "center": [x, y, z], "radius": r, "height": h,
      "axis": "z", "color": "#888888"},
     {"name": "skid", "type": "box", "center": [x, y, z], "size": [dx, dy, dz]},
     {"name": "wall", "type": "extrude", "profile": [[x, y], ...], "holes": [[[x, y], ...]],
      "base": z, "height": h},
+    {"name": "roof", "type": "mesh", "vertices": [[x, y, z], ...], "faces": [[0, 1, 2], ...]},
     {"name": "line1", "type": "pipe", "points": [[x, y, z], ...], "radius": r}
   ]
 }
@@ -21,7 +22,17 @@ import numpy as np
 import trimesh
 from shapely.geometry import Polygon
 
-UNITS = {"mm": 0.001, "cm": 0.01, "m": 1.0, "in": 0.0254, "ft": 0.3048}
+UNITS = {
+    "mm": 0.001,
+    "cm": 0.01,
+    "dm": 0.1,
+    "m": 1.0,
+    "mil": 0.0000254,  # a thousandth of an inch
+    "in": 0.0254,
+    "ft": 0.3048,
+    "yd": 0.9144,
+    "us-ft": 1200 / 3937,  # the survey foot of US site plans
+}
 Z_UP_TO_Y_UP = trimesh.transformations.rotation_matrix(-np.pi / 2, [1, 0, 0])
 
 
@@ -112,7 +123,17 @@ def _pipe(part, label):
     return trimesh.util.concatenate(pieces)
 
 
-BUILDERS = {"box": _box, "cylinder": _cylinder, "extrude": _extrude, "pipe": _pipe}
+def _mesh(part, label):
+    vertices = _points(part.get("vertices"), 3, 3, f"{label} vertices")
+    faces = _points(part.get("faces"), 3, 1, f"{label} faces")
+    if (faces != np.round(faces)).any() or faces.min() < 0 or faces.max() >= len(vertices):
+        raise SpecError(f"{label} faces must hold positions in its vertices list, counted from 0")
+    mesh = trimesh.Trimesh(vertices, faces.astype(int), process=True)
+    trimesh.repair.fix_normals(mesh, multibody=True)
+    return mesh
+
+
+BUILDERS = {"box": _box, "cylinder": _cylinder, "extrude": _extrude, "pipe": _pipe, "mesh": _mesh}
 
 
 def _linear(byte):
@@ -164,6 +185,7 @@ def build_scene(spec: dict) -> trimesh.Scene:
                 baseColorFactor=_rgba(part.get("color", "#9aa4ae"), label),
                 metallicFactor=0.2,
                 roughnessFactor=0.7,
+                doubleSided=kind == "mesh",  # it may be open, and seen from behind
             )
         )
         scene.add_geometry(mesh, node_name=name, geom_name=name)

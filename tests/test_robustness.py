@@ -8,6 +8,7 @@ from blueprint2glb.ingest.dxf import load_dxf
 from blueprint2glb.spec import SpecError, build_scene
 
 BOX = {"name": "a", "type": "box", "center": [0, 0, 0], "size": [1, 1, 1]}
+MESH = {"name": "a", "type": "mesh", "vertices": [[0, 0, 0], [1, 0, 0], [0, 1, 0]]}
 SQUARE = {"name": "a", "type": "extrude", "profile": [[0, 0], [1, 0], [1, 1]], "height": 1}
 
 
@@ -19,6 +20,8 @@ SQUARE = {"name": "a", "type": "extrude", "profile": [[0, 0], [1, 0], [1, 1]], "
         {"units": ["mm"], "parts": [BOX]},
         {"parts": [{**SQUARE, "height": 10**400}]},
         {"parts": [{**BOX, "size": [10**400, 1, 1]}]},
+        {"parts": [{**MESH, "faces": [[0, 1, 3]]}]},
+        {"parts": [{**MESH, "faces": [[0, 1, 0.5]]}]},
     ],
 )
 def test_malformed_spec_raises_spec_error(spec):

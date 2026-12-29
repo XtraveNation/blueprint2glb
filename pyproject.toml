@@ -18,6 +18,7 @@ dependencies = [
     "scipy",
     "networkx",
     "cascadio",
+    "lxml",
 ]
 
 [project.optional-dependencies]

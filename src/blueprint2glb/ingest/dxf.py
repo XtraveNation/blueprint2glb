@@ -2,7 +2,7 @@
 
 Closed outlines (polylines, circles, ellipses, splines) are extruded upwards from their elevation.
 A lone circle becomes a cylinder. An outline inside another on the same layer, at the same
-elevation and height, is a hole in it. Parts are named <layer>_<n>.
+elevation and height, is a hole in it. Parts are named <layer>_<n>. 3D content is read by dxf3d.py.
 
 Loose lines, arcs and open polylines on one layer count as an outline where they join end to end.
 
@@ -13,6 +13,7 @@ Extrusion height: the entity's thickness, else the height argument, else 1 metre
 """
 
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -20,6 +21,7 @@ from collections import Counter
 from fnmatch import fnmatchcase
 from pathlib import Path
 
+import ezdxf
 import numpy as np
 import shapely
 from ezdxf import recover
@@ -27,6 +29,7 @@ from ezdxf.addons import odafc
 from ezdxf.entities import LWPolyline, Spline
 from ezdxf.lldxf.const import DXFError
 from ezdxf.lldxf.tags import Tags
+from ezdxf.lldxf.validator import is_binary_dxf_file
 from ezdxf.path import make_path
 from scipy.sparse import coo_array
 from scipy.sparse.csgraph import connected_components
@@ -34,9 +37,10 @@ from scipy.spatial import KDTree
 from shapely.geometry import LinearRing, LineString, Point, Polygon
 
 from ..spec import UNITS
+from .dxf3d import add_surface, is_3d, surface_parts
 from .walls import THICKEST, THINNEST, find_walls
 
-INSUNITS = {1: "in", 2: "ft", 4: "mm", 5: "cm", 6: "m"}
+INSUNITS = {1: "in", 2: "ft", 4: "mm", 5: "cm", 6: "m", 9: "mil", 10: "yd", 14: "dm", 21: "us-ft"}
 OUTLINES = {"LWPOLYLINE", "POLYLINE", "CIRCLE", "ELLIPSE", "SPLINE", "LINE", "ARC"}
 JOIN_GAP = 2e-5  # metres between the ends of loose lines that are meant to touch
 DWG_HELP = (
@@ -91,6 +95,7 @@ def load_dxf(
 
     groups = {}  # (layer, base, height) -> [(polygon, circle or None)], or what find_walls takes
     loose = {}  # (layer, base, height) -> {key: (points, what)} of open outlines
+    surfaces = []
     skipped = Counter()
     selected = False
     for entity, layer in _entities(doc, doc.modelspace(), None, skipped):
@@ -99,6 +104,8 @@ def load_dxf(
         selected = True
         if walls:
             reason = _add_wall_lines(entity, layer, default_height, groups, UNITS[units])
+        elif is_3d(entity):
+            reason = add_surface(entity, layer, surfaces)
         else:
             reason = _add_outline(entity, layer, default_height, groups, loose)
         if reason:
@@ -127,6 +134,9 @@ def load_dxf(
         for shape in shapes:
             count[layer] += 1
             parts.append({"name": f"{layer}_{count[layer]}", **_part(shape, base, tall)})
+    for layer, part in surface_parts(surfaces):
+        count[layer] += 1
+        parts.append({"name": f"{layer}_{count[layer]}", **part})
 
     found = ", ".join(f"{n} {what}" for what, n in sorted(skipped.items())) or "nothing"
     if not parts and walls:
@@ -136,8 +146,9 @@ def load_dxf(
         )
     if not parts:
         raise ValueError(
-            f"{path.name} has no closed polylines or circles to extrude (found {found}). Join loose "
-            "lines into closed polylines; export 3D solids and meshes as STEP or STL instead"
+            f"{path.name} has no closed polylines or circles to extrude, and no 3D faces or meshes "
+            f"(found {found}). Join loose lines into closed polylines; export 3D solids as STEP, or "
+            "as STL, from your CAD program instead"
         )
     if skipped:
         print(f"note: {path.name}: not converted: {found}", file=sys.stderr)
@@ -162,11 +173,18 @@ def _matches(layer, patterns):
 def _recentre(spec, filename):
     """Move a drawing far from 0,0 (survey coordinates) next to it, and record the shift."""
     parts = spec["parts"]
-    first = [(p.get("center") or p["profile"][0])[:2] for p in parts]
+    first = [
+        p["vertices"][:, :2].min(axis=0)
+        if "vertices" in p
+        else (p.get("center") or p["profile"][0])[:2]
+        for p in parts
+    ]
     origin = np.round(np.min(first, axis=0))
     if np.abs(origin).max() * UNITS[spec["units"]] < 10_000:
         return
     for part in parts:
+        if "vertices" in part:
+            part["vertices"][:, :2] -= origin
         if "center" in part:
             part["center"][:2] = np.round(part["center"][:2] - origin, 6).tolist()
         for ring in [part.get("profile", []), *part.get("holes", [])]:
@@ -181,9 +199,21 @@ def _read(path):
 
 def _read_dxf(path):
     try:
+        if is_binary_dxf_file(path):
+            return _read_binary_dxf(path)
         return recover.readfile(path)[0]
     except DXFError as error:
         raise ValueError(f"could not read {path.name}: {error}") from error
+
+
+def _read_binary_dxf(path):
+    """Read what recover cannot. It does no repairs, so a damaged file is refused."""
+    try:
+        doc = ezdxf.readfile(path)
+    except (ValueError, struct.error) as error:
+        raise ValueError(f"could not read {path.name}: damaged binary DXF ({error})") from error
+    doc.audit()
+    return doc
 
 
 def _read_dwg(path):
@@ -234,8 +264,6 @@ def _add_outline(entity, layer, default_height, groups, loose):
     kind = entity.dxftype()
     if kind not in OUTLINES:
         return kind
-    if kind == "POLYLINE" and not (entity.is_2d_polyline or entity.is_3d_polyline):
-        return "polyline mesh"
     path = make_path(entity)
     if len(path) == 0:
         return f"empty {kind}"

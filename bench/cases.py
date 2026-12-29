@@ -191,14 +191,22 @@ def write_iges(path, corners, unit_flag, unit_name):
     return path
 
 
-@case("iges-mm", "backlog", size=SIZE)
+@case("iges-mm", "supported", size=SIZE)
 def _(folder):
     return write_iges(folder / "a.igs", corners(100, 200, 300), 2, "MM")
 
 
-@case("iges-inches", "backlog", size=(0.254, 0.508, 0.762))
+@case("iges-inches", "supported", size=(0.254, 0.508, 0.762))
 def _(folder):
     return write_iges(folder / "a.iges", corners(10, 20, 30), 1, "IN")
+
+
+@case("iges-truncated", "supported", error="a.igs")
+def _(folder):
+    """Without its last faces and its end record."""
+    path = write_iges(folder / "a.igs", corners(100, 200, 300), 2, "MM")
+    path.write_bytes(path.read_bytes()[: path.stat().st_size * 4 // 5])
+    return path
 
 
 # --- meshes
@@ -363,12 +371,12 @@ def write_3mf(path, unit, scale):
     return path
 
 
-@case("3mf-millimetres", "backlog", **GLTF_EXPECT)
+@case("3mf-millimetres", "supported", **GLTF_EXPECT)
 def _(folder):
     return write_3mf(folder / "a.3mf", "millimeter", 1)
 
 
-@case("3mf-inches", "backlog", **GLTF_EXPECT)
+@case("3mf-inches", "supported", **GLTF_EXPECT)
 def _(folder):
     return write_3mf(folder / "a.3mf", "inch", 1 / 25.4)
 
@@ -461,9 +469,20 @@ def _(doc, space):
     space.add_lwpolyline(rect(500_000, 6_000_000, 0.1, 0.2), close=True)
 
 
-@dxf("dxf-binary", "backlog", "--height", "300", save={"fmt": "bin"}, **BOX)
+@dxf("dxf-binary", "supported", "--height", "300", save={"fmt": "bin"}, **BOX)
 def _(doc, space):
     space.add_lwpolyline(rect(0, 0, 100, 200), close=True)
+
+
+@case("dxf-binary-truncated", "supported", error="could not read broken")
+def _(folder):
+    doc = ezdxf.new(units=4)
+    for x in range(200):
+        doc.modelspace().add_circle((x * 10, 0), 4)
+    doc.saveas(folder / "broken.dxf", fmt="bin")
+    data = (folder / "broken.dxf").read_bytes()
+    (folder / "broken.dxf").write_bytes(data[: len(data) * 4 // 5])
+    return folder / "broken.dxf"
 
 
 @dxf("dxf-old-code-page", "supported", version="R2000", names={"BEHÄLTER_1"})
@@ -490,9 +509,15 @@ def _(doc, space):
     space.add_lwpolyline(rect(0, 0, 100, 10), close=True)
 
 
-@dxf("dxf-decimetres", "backlog", "--height", "3", units=14, **BOX)
+@dxf("dxf-decimetres", "supported", "--height", "3", units=14, **BOX)
 def _(doc, space):
     space.add_lwpolyline(rect(0, 0, 1, 2), close=True)
+
+
+@dxf("dxf-us-survey-feet", "supported", "--height", "3937", units=21, size=(1200, 2400, 1200))
+def _(doc, space):
+    """The US survey foot is 1200/3937 m, 2 mm longer than the usual foot per kilometre."""
+    space.add_lwpolyline(rect(0, 0, 3937, 7874), close=True)
 
 
 def tags(*pairs):
@@ -545,25 +570,36 @@ def cube():
     return forms.cube(center=False).scale(100, 200, 300)
 
 
-@dxf("dxf-3dface", "backlog", **BOX)
+@dxf("dxf-3dface", "supported", **BOX)
 def _(doc, space):
     for face in cube().faces_as_vertices():
         space.add_3dface(list(face))
 
 
-@dxf("dxf-mesh", "backlog", **BOX)
+@dxf("dxf-mesh", "supported", **BOX)
 def _(doc, space):
     cube().render_mesh(space)
 
 
-@dxf("dxf-polyface", "backlog", **BOX)
+@dxf("dxf-polyface", "supported", **BOX)
 def _(doc, space):
     cube().render_polyface(space)
 
 
-@dxf("dxf-3dsolid", "backlog", **BOX)
+@dxf("dxf-3dsolid", "supported", **BOX)
 def _(doc, space):
     acis.export_dxf(space.add_3dsolid(), [acis.body_from_mesh(cube())])
+
+
+@dxf("dxf-3dsolid-block-mirrored", "supported", size=(0.2, 0.2, 0.3), volume=2 * VOLUME, parts=1)
+def _(doc, space):
+    acis.export_dxf(doc.blocks.new("B").add_3dsolid(), [acis.body_from_mesh(cube())])
+    space.add_blockref("B", (1000, 0), dxfattribs={"xscale": -2})
+
+
+@dxf("dxf-mesh-survey-coordinates", "supported", units=6, **BOX)
+def _(doc, space):
+    cube().scale_uniform(0.001).translate(500_000, 6_000_000, 0).render_mesh(space)
 
 
 # --- DXF: floor plans

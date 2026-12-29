@@ -9,7 +9,7 @@ from . import __version__, export
 from .spec import UNITS, build_scene
 
 DXF = {".dxf", ".dwg"}
-MESH = {".step", ".stp", ".stl", ".obj", ".ply", ".glb", ".gltf"}
+MESH = {".step", ".stp", ".igs", ".iges", ".3mf", ".stl", ".obj", ".ply", ".glb", ".gltf"}
 DRAWING = {".png", ".jpg", ".jpeg", ".webp", ".pdf"}
 
 
@@ -74,6 +74,9 @@ def convert(
     x, y, z = scene.extents
     print(f"size: {x:.4g} x {z:.4g} m in plan, {y:.4g} m high")
     if spec is not None and suffix in DXF:
+        if any(part["type"] == "mesh" for part in spec["parts"]):
+            print(f"note: no {name}.spec.json, because {source.name} has 3D parts", file=sys.stderr)
+            return glb
         _write_spec(out / f"{name}.spec.json", spec)
     return glb
 

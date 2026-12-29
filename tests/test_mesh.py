@@ -3,6 +3,7 @@ import io
 import numpy as np
 import pytest
 import trimesh
+from cases import corners, write_iges
 from step_fixture import write_step
 
 from blueprint2glb.ingest.mesh import load_mesh
@@ -131,3 +132,22 @@ def test_corners_already_rounded_in_the_file_give_a_warning(tmp_path, capsys):
     box.export(tmp_path / "far.obj", digits=6)
     load_mesh(tmp_path / "far.obj", units="m")
     assert capsys.readouterr().err == ""
+
+
+def test_3mf_unit_can_be_overridden(tmp_path):
+    path = tmp_path / "tank.3mf"
+    path.write_bytes(trimesh.Scene({"tank": BOX}).export(file_type="3mf"))
+    np.testing.assert_allclose(
+        part_bounds(load_mesh(path, units="cm"))["tank"],
+        np.multiply(BOX_IN_METRES, 10),
+        atol=1e-6,
+    )
+
+
+def test_iges_names_and_units(tmp_path):
+    path = write_iges(tmp_path / "tank.igs", corners(100, 200, 300), 2, "MM")
+    parts = part_bounds(load_mesh(path))
+    assert set(parts) == {"tank"}
+    np.testing.assert_allclose(parts["tank"], BOX_IN_METRES, atol=1e-6)
+    with pytest.raises(ValueError, match="states its own units"):
+        load_mesh(path, units="mm")
