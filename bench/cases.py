@@ -117,7 +117,7 @@ def _(folder):
     return write_step(folder / "a.step", [("tank", BOUNDS[1], [(5e8, 6e9, 0)])])
 
 
-@case("step-survey-coordinates", "backlog", **BOX)
+@case("step-survey-coordinates", "supported", **BOX)
 def _(folder):
     """The corners themselves are that far away."""
     path = write_step(folder / "a.step", [("tank", BOUNDS[1], [(0, 0, 0)])])
@@ -127,6 +127,26 @@ def _(folder):
         return f"CARTESIAN_POINT('',({x + 5e8},{y + 6e9},{z}))"
 
     path.write_text(re.sub(r"CARTESIAN_POINT\('',\((.*?)\)\)", move, path.read_text()))
+    return path
+
+
+MIXED = {"size": (1.1, 0.2, 0.3), "names": {"near", "far"}, "volume": 2 * VOLUME}
+
+
+@case("step-survey-mixed", "supported", **MIXED)
+def _(folder):
+    """One part drawn at its survey position, next to one drawn at 0,0 and placed there."""
+    boxes = [("far", BOUNDS[1], [(0, 0, 0)]), ("near", BOUNDS[1], [(5e8 + 1000, 6e9, 0)])]
+    path = write_step(folder / "a.step", boxes)
+    parts = re.split(r"CARTESIAN_POINT\('',\((.*?)\)\)", path.read_text())
+    # Points 0 and 1 are the origins of the assembly and of the first box. Then come the 8 corners
+    # of that box and a point on each of its 6 faces.
+    for index in range(len(parts) // 2):
+        x, y, z = map(float, parts[2 * index + 1].split(","))
+        if 2 <= index < 16:
+            x, y = x + 5e8, y + 6e9
+        parts[2 * index + 1] = f"CARTESIAN_POINT('',({x},{y},{z}))"
+    path.write_text("".join(parts))
     return path
 
 
@@ -190,6 +210,13 @@ def _(folder):
     return folder / "a.stl"
 
 
+@case("stl-trailing-bytes", "supported", **BOX)
+def _(folder):
+    """Some programs pad the file after the last triangle."""
+    (folder / "a.stl").write_bytes(box().export(file_type="stl") + bytes(10))
+    return folder / "a.stl"
+
+
 @case("stl-ascii-inches", "supported", "--units", "in", size=np.multiply(SIZE, 25.4), parts=1)
 def _(folder):
     box().export(folder / "a.stl", file_type="stl_ascii")
@@ -235,13 +262,21 @@ def _(folder):
     return obj_objects(folder, relative=False)
 
 
-@case("obj-relative-indices", "backlog", **OBJECTS)
+@case("obj-relative-indices", "supported", **OBJECTS)
 def _(folder):
     """Negative indices count back from the latest vertex."""
     return obj_objects(folder, relative=True)
 
 
-@case("obj-survey-coordinates", "backlog", "--units", "m", **BOX)
+@case("obj-texture-coordinates", "backlog", "--units", "m", size=(1, 1, 0), parts=1)
+def _(folder):
+    """A triangle with texture coordinates, but no material."""
+    corners = "v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\n"
+    (folder / "a.obj").write_text(corners + "f 1/1 2/2 3/3\n")
+    return folder / "a.obj"
+
+
+@case("obj-survey-coordinates", "supported", "--units", "m", **BOX)
 def _(folder):
     box((500_000, 6_000_000, 0), 0.001).export(folder / "a.obj", digits=6)
     return folder / "a.obj"
@@ -253,7 +288,7 @@ def _(folder):
     return folder / "a.ply"
 
 
-@case("ply-survey-coordinates", "backlog", "--units", "m", **BOX)
+@case("ply-survey-coordinates", "supported", "--units", "m", **BOX)
 def _(folder):
     """Double precision coordinates, as point cloud and survey software writes them."""
     mesh = box((500_000, 6_000_000, 0), 0.001)
@@ -634,9 +669,9 @@ def path_case(name, status, filename):
 for suffix in ("stl", "obj", "step", "dxf"):
     path_case(f"path-accented-{suffix}", "supported", f"Anlage #1 plän.{suffix}")
 
-# Fails on Windows only, where Python cannot print the name when output goes to a pipe or file.
-path_case("path-chinese-stl", "backlog", "图纸.stl")
-path_case("path-chinese-step", "backlog", "图纸.step")
+# Windows cannot print these names when output goes to a pipe or file.
+path_case("path-chinese-stl", "supported", "图纸.stl")
+path_case("path-chinese-step", "supported", "图纸.step")
 
 
 @case("bad-type", "supported", error="unsupported file type: .sldprt")
@@ -654,15 +689,22 @@ def bytes_case(name, status, filename, data, error):
 
 UNREADABLE = "(could not read|empty).*broken|broken.*(empty|no surfaces|found nothing)"
 for suffix in ("step", "stl", "obj", "ply", "glb", "dxf"):
-    status = "backlog" if suffix in {"glb", "dxf"} else "supported"
-    bytes_case(f"bad-empty-{suffix}", status, f"broken.{suffix}", b"", UNREADABLE)
+    bytes_case(f"bad-empty-{suffix}", "supported", f"broken.{suffix}", b"", UNREADABLE)
 
 # A download that was cut short must not pass as a smaller model.
 for suffix in ("stl", "ply", "glb"):
-    status = "backlog" if suffix == "stl" else "supported"
     ball = trimesh.creation.icosphere(subdivisions=3).export(file_type=suffix)
     cut = ball[: len(ball) * 2 // 3]
-    bytes_case(f"bad-truncated-{suffix}", status, f"broken.{suffix}", cut, UNREADABLE)
+    bytes_case(f"bad-truncated-{suffix}", "supported", f"broken.{suffix}", cut, UNREADABLE)
+
+ball = trimesh.creation.icosphere(subdivisions=3)
+cut = ball.export(file_type="ply", encoding="ascii")
+bytes_case(
+    "bad-truncated-ascii-ply", "supported", "broken.ply", cut[: len(cut) * 4 // 5], UNREADABLE
+)
+solid = ball.export(file_type="stl_ascii").encode()  # two of them, the second cut in half
+cut = solid + solid[: len(solid) // 2]
+bytes_case("bad-truncated-ascii-stl", "supported", "broken.stl", cut, UNREADABLE)
 
 
 @case("bad-truncated-dxf", "supported", error="broken")

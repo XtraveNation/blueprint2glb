@@ -8,16 +8,22 @@ Units and up axis, by format:
 
 import io
 import re
+import sys
 from pathlib import Path
 
 import cascadio
 import numpy as np
 import trimesh
 
+from ..export import FAR
 from ..spec import UNITS, Z_UP_TO_Y_UP
 
 # Tessellation of curved STEP faces: 0.5 mm deviation, 0.25 rad per facet.
 STEP_TOLERANCE = {"tol_linear": 0.5, "tol_angular": 0.25}
+# 3D points only: 2D ones are positions on a surface.
+STEP_POINT = re.compile(
+    rb"(CARTESIAN_POINT\s*\(\s*'(?:[^']|'')*'\s*,\s*\()([^(),]+,[^(),]+,[^(),]+)(\)\s*\))"
+)
 
 
 def load_mesh(path: Path, units: str | None = None) -> trimesh.Scene:
@@ -31,7 +37,14 @@ def load_mesh(path: Path, units: str | None = None) -> trimesh.Scene:
         # cascadio scales to metres but leaves the model Z-up.
         loaded, transform = _load_step(path), Z_UP_TO_Y_UP
     else:
-        loaded = _load(path, **(_obj_options(path) if suffix == ".obj" else {}))
+        if suffix == ".obj":
+            loaded = _load_obj(path)
+        elif suffix == ".stl":
+            loaded = _load_stl(path)
+        else:
+            if suffix == ".ply":
+                _check_ply(path)
+            loaded = _load(path)
         if suffix in {".glb", ".gltf"}:
             transform = _scale(units or "m")
         else:
@@ -43,28 +56,127 @@ def _scale(units):
     return np.diag([UNITS[units]] * 3 + [1.0])
 
 
-def _load(source, **options):
+def _load(path, data=None, **options):
+    """Read a file, or data in its place."""
+    source = path if data is None else io.BytesIO(data)
     try:
         return trimesh.load_scene(source, **options)
     except Exception as error:  # trimesh raises whatever its parsers hit on a damaged file
-        raise ValueError(f"could not read {source}: {error}") from error
+        raise ValueError(f"could not read {path}: {error}") from error
 
 
 def _load_step(path):
+    data = path.read_bytes()
+    loaded = _tessellate(path, data)
+    if any(_reach(mesh) > FAR for mesh in loaded.geometry.values()):
+        _restore_far_parts(path, data, loaded)
+    return loaded
+
+
+def _tessellate(path, data):
     # Passed as bytes because cascadio cannot open non-ASCII paths on Windows.
-    glb = cascadio.to_glb_bytes(path.read_bytes(), cascadio.FileType.STEP, **STEP_TOLERANCE)
+    glb = cascadio.to_glb_bytes(data, cascadio.FileType.STEP, **STEP_TOLERANCE)
     if not glb:
         raise ValueError(f"could not read {path}: not a valid STEP file")
-    return _load(io.BytesIO(glb), file_type="glb")
+    return _load(path, glb, file_type="glb")
 
 
-def _obj_options(path):
+def _reach(mesh):
+    return np.abs(mesh.bounds).max()
+
+
+def _restore_far_parts(path, data, loaded):
+    """Replace parts that cascadio rounded, because it returns 32-bit corners.
+
+    Moving every 3D point in the file, placements included, moves each part within its own
+    coordinates and changes nothing else. So read a moved copy, and move its parts back in 64 bits.
+    """
+    points = np.array([[float(v) for v in m[2].split(b",")] for m in STEP_POINT.finditer(data)])
+    if not len(points):
+        return
+    reach = np.abs(points).max(axis=1)
+    # Only the far points count: a file can also hold many parts drawn near 0,0,0.
+    shift = np.round(np.median(points[reach > reach.max() / 2], axis=0))
+
+    def move(match):
+        moved = [float(v) - s for v, s in zip(match[2].split(b","), shift, strict=True)]
+        return match[1] + ",".join(f"{v:.12f}" for v in moved).encode() + match[3]
+
+    near = _tessellate(path, STEP_POINT.sub(move, data))
+    for name, mesh in loaded.geometry.items():
+        better = near.geometry.get(name)
+        if better is None or _reach(better) >= _reach(mesh):
+            continue
+        # Metres per file unit. The rounding removes the 32-bit error: 0.3048, not 0.30480002.
+        offset = mesh.bounds.mean(axis=0) - better.bounds.mean(axis=0)
+        scale = float(f"{np.linalg.norm(offset) / np.linalg.norm(shift):.5g}")
+        better.apply_translation(shift * scale)
+        loaded.geometry[name] = better
+
+
+def _load_obj(path):
     """One part per object, else per group, else per material (trimesh's default)."""
-    text = path.read_text(encoding="utf-8", errors="replace")
+    text = path.read_text(encoding="utf-8", errors="surrogateescape")
+    options = {}
     for keyword, option in (("o", "split_objects"), ("g", "split_groups")):
         if re.search(rf"^{keyword} ", text, re.MULTILINE):
-            return {option: True, "group_material": False}
-    return {}
+            options = {option: True, "group_material": False}
+            break
+    if not re.search(r"^\s*f\s.*-\d", text, re.MULTILINE):
+        return _load(path, **options)
+    data = _absolute_indices(text).encode("utf-8", errors="surrogateescape")
+    resolver = trimesh.resolvers.FilePathResolver(path)  # finds the material file
+    return _load(path, data, file_type="obj", resolver=resolver, **options)
+
+
+def _absolute_indices(text):
+    """Replace OBJ indices that count back from the latest vertex, which trimesh misreads."""
+    count = {"v": 0, "vt": 0, "vn": 0}
+    lines = text.replace("\\\n", " ").split("\n")
+    for number, line in enumerate(lines):
+        keyword, *values = line.split() or [""]
+        if keyword in count:
+            count[keyword] += 1
+        elif keyword == "f" and "-" in line:
+            corners = [
+                "/".join(
+                    str(total + 1 + int(index)) if index.startswith("-") else index
+                    for index, total in zip(corner.split("/"), count.values(), strict=False)
+                )
+                for corner in values
+            ]
+            lines[number] = " ".join(["f", *corners])
+    return "\n".join(lines)
+
+
+def _load_stl(path):
+    data = path.read_bytes()
+    text = data.lower()
+    last = text.rfind(b"facet normal")
+    if last >= 0:
+        if b"endsolid" not in text[last:]:
+            raise ValueError(f"could not read {path}: it is cut short, with no endsolid at the end")
+    elif len(data) >= 84:
+        # Binary: an 80 byte header, the number of triangles, then 50 bytes for each.
+        count = int.from_bytes(data[80:84], "little")
+        if len(data) < 84 + 50 * count:
+            raise ValueError(
+                f"could not read {path}: it is cut short or not an STL file "
+                f"({(len(data) - 84) // 50} of {count} triangles)"
+            )
+        # trimesh refuses files with something after the last triangle.
+        return _load(path, data[: 84 + 50 * count], file_type="stl")
+    return _load(path)
+
+
+def _check_ply(path):
+    """trimesh reads a text PLY that was cut short as a smaller model."""
+    head, _, body = path.read_bytes().partition(b"end_header")
+    if re.search(rb"^format\s+ascii", head, re.MULTILINE):
+        wanted = sum(int(n) for n in re.findall(rb"^element\s+\S+\s+(\d+)", head, re.MULTILINE))
+        found = len(body.split(b"\n", 1)[-1].splitlines())
+        if found < wanted:
+            raise ValueError(f"could not read {path}: it is cut short ({found} of {wanted} rows)")
 
 
 def _named_scene(loaded, transform, path):
@@ -84,9 +196,13 @@ def _named_scene(loaded, transform, path):
     }
     taken = set(nodes) - unnamed
     count = 0
+    coarsest = 0
     for node in nodes:
         matrix, geometry = loaded.graph[node]
         mesh = loaded.geometry[geometry]
+        if np.array_equal(mesh.vertices, mesh.vertices.astype(np.float32)):
+            step = np.spacing(np.float32(_reach(mesh)))
+            coarsest = max(coarsest, step * np.linalg.norm((transform @ matrix)[:3, 0]))
         if not mesh.visual.defined:
             # Without a material, glTF viewers fall back to bare metal, which renders almost black.
             mesh.visual = trimesh.visual.TextureVisuals(
@@ -103,4 +219,10 @@ def _named_scene(loaded, transform, path):
             taken.add(name)
         scene.geometry[geometry] = mesh
         scene.graph.update(frame_to=name, matrix=transform @ matrix, geometry=geometry)
+    if coarsest > 0.01:
+        print(
+            f"warning: {path.name}: corners may be rounded to {coarsest:.1g} m, because they are "
+            "32-bit numbers far from 0,0. Move the model near 0,0 and export it again",
+            file=sys.stderr,
+        )
     return scene

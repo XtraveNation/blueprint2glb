@@ -28,6 +28,8 @@ def convert(
         raise ValueError(f"unsupported file type: {suffix or source.name}")
     if not source.is_file():
         raise ValueError(f"no such file: {source}")
+    if source.stat().st_size == 0:
+        raise ValueError(f"{source} is empty")
     if (out / f"{source.stem.removesuffix('.spec')}.glb").resolve() == source.resolve():
         raise ValueError(f"{source} would be overwritten; choose another output folder with -o")
     if units and suffix in DRAWING | {".json"}:
@@ -115,6 +117,8 @@ def main(argv: list[str] | None = None) -> int:
     cmd = commands.add_parser("layers", help="list the layers of a DXF or DWG file")
     cmd.add_argument("input", type=Path)
     args = parser.parse_args(argv)
+    # Windows consoles and pipes often cannot show every file or layer name.
+    sys.stdout.reconfigure(errors="backslashreplace")
     try:
         if args.command == "layers":
             _print_layers(args.input)

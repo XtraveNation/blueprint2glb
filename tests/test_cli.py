@@ -1,3 +1,4 @@
+import io
 import json
 from pathlib import Path
 
@@ -103,3 +104,25 @@ def test_input_is_not_overwritten(tmp_path, capsys):
     code, _ = run(capsys, source, "-o", tmp_path)
     assert code == 1
     assert source.read_bytes() == before
+
+
+def test_far_away_models_are_moved_and_keep_their_layout(tmp_path, capsys):
+    x, y = 500_000, 6_000_000
+    parts = [
+        {"name": "a", "type": "box", "center": [x + 0.05, y + 0.1, 0.15], "size": [0.1, 0.2, 0.3]},
+        {"name": "b", "type": "box", "center": [x + 3.05, y + 0.1, 0.15], "size": [0.1, 0.2, 0.3]},
+    ]
+    (tmp_path / "far.json").write_text(json.dumps({"units": "m", "parts": parts}))
+    code, printed = run(capsys, tmp_path / "far.json", "-o", tmp_path)
+    assert code == 0
+    assert "note: far: moved by -500000.0, -6000000.0 m in plan and 0.0 m up" in printed.err
+    assert json.loads((tmp_path / "manifest.json").read_text())["origin"] == [x, 0, -y]
+    scene = trimesh.load_scene(tmp_path / "far.glb")
+    np.testing.assert_allclose(scene.bounds, [[0, 0, -0.2], [3.1, 0.3, 0]], atol=1e-5)
+
+
+def test_names_the_console_cannot_show(tmp_path, monkeypatch):
+    trimesh.creation.box().export(tmp_path / "图纸.stl")
+    console = io.TextIOWrapper(io.BytesIO(), encoding="cp1252")
+    monkeypatch.setattr("sys.stdout", console)
+    assert main(["convert", str(tmp_path / "图纸.stl"), "-o", str(tmp_path / "out")]) == 0

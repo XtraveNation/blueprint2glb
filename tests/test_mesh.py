@@ -109,3 +109,25 @@ def test_step_reader_placeholder_names_become_file_names(tmp_path):
     path = tmp_path / "bracket.glb"
     path.write_bytes(scene.export(file_type="glb"))
     assert sorted(load_mesh(path).graph.nodes_geometry) == ["bracket_1", "bracket_2", "bracket_3"]
+
+
+def test_obj_relative_indices_count_each_kind_separately(tmp_path):
+    corners = "v {0} 0 0\nv {1} 0 0\nv {0} 1 0\nvt 0 0\nvt 1 0\nvn 0 0 1\n"
+    face = "f -3/-2/-1 -2/-1/-1 \\\n-1/-2/-1\n"
+    path = tmp_path / "model.obj"
+    path.write_text(f"o a\n{corners.format(0, 1)}{face}o b\n{corners.format(5, 6)}{face}")
+    scene = load_mesh(path, units="m")
+    for name, x in (("a", 0), ("b", 5)):
+        mesh = scene.geometry[scene.graph[name][1]]
+        assert mesh.bounds.tolist() == [[x, 0, 0], [x + 1, 1, 0]]
+        assert sorted(mesh.visual.uv.tolist()) == [[0, 0], [0, 0], [1, 0]]
+
+
+def test_corners_already_rounded_in_the_file_give_a_warning(tmp_path, capsys):
+    box = trimesh.creation.box(bounds=[[5e5, 6e6, 0], [5e5 + 0.1, 6e6 + 0.2, 0.3]])
+    box.export(tmp_path / "far.stl")  # binary STL is 32-bit
+    load_mesh(tmp_path / "far.stl", units="m")
+    assert "warning: far.stl: corners may be rounded to 0.5 m" in capsys.readouterr().err
+    box.export(tmp_path / "far.obj", digits=6)
+    load_mesh(tmp_path / "far.obj", units="m")
+    assert capsys.readouterr().err == ""
