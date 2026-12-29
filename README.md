@@ -18,9 +18,10 @@ STEP and mesh files skip the spec: their geometry is converted directly.
   not use this path for drawings you may not share. All other formats are converted on your machine.
 - **DXF and DWG files are treated as flat plans.** Closed outlines are extruded upwards. Loose lines,
   text and 3D solids are not converted. Export 3D CAD models as STEP instead.
-- **Architectural floor plans often convert badly.** Walls drawn as separate lines are not extruded,
-  while closed footprint or dimension outlines are. Check the units too: a file header can be wrong,
-  so compare the printed size with what you expect and use `--units` to override it.
+- **Floor plans need `--walls` and usually a layer selection**, see [Floor plans](#floor-plans). Even
+  then, curved walls and walls drawn as a single line are missed, and doors and windows are not
+  modelled. Check the units too: a file header can be wrong, so compare the printed size with what
+  you expect and use `--units` to override it.
 - **STEP has been tried on the [NIST PMI test models](https://www.nist.gov/ctl/smart-connected-systems-division/smart-connected-manufacturing-systems-group/mbe-pmi-0)**,
   which are single machined parts, not large assemblies.
 - **DWG needs an external converter**: [ODA File Converter](https://www.opendesign.com/guestfiles/oda_file_converter)
@@ -75,8 +76,38 @@ convert the spec itself: `blueprint2glb convert out/drawing.spec.json -o out`. S
 | Spec (`.json`) | `units` in the spec | `name` in the spec |
 
 For DXF and DWG, the height of a part is the entity's thickness, else `--height` (in drawing units),
-else 1 metre. An outline inside another on the same layer, at the same level and height, becomes a
+else 1 metre (2.4 metres with `--walls`). An outline inside another on the same layer, at the same level and height, becomes a
 hole.
+
+### Floor plans
+
+Plans usually draw a wall as two parallel lines. `--walls` builds walls from those pairs and converts
+nothing else, so closed footprints, notes and circles are left out. See which layers hold the walls,
+then use only those:
+
+```sh
+blueprint2glb layers plan.dxf
+blueprint2glb convert plan.dxf --walls --layers "*wall*" --skip-layers "*footing*" -o out
+```
+
+`--layers` and `--skip-layers` take one or more patterns, ignore case, and also work without `--walls`.
+Put the input file before them.
+
+Two lines make a wall if they are on the same layer, parallel, and 50 to 400 mm apart. Walls are 2.4 m
+high unless `--height` is given (in drawing units). Walls that touch become one part, so a part can
+span several rooms. What to expect:
+
+- Curved walls, walls drawn as one line or one wide polyline, and faces on different layers are missed.
+- Doors and windows become full-height gaps, with nothing above or below them. If their lines are on
+  a selected layer, they may be filled in as wall instead.
+- Any other parallel lines 50 to 400 mm apart become walls too: counters, stairs, footings, frames.
+  Without a layer selection, expect a lot of these.
+- A wall drawn with extra lines inside it, such as a cavity or finishes, can come out too thin.
+- Gaps along a wall of up to 400 mm, and notches narrower than 200 mm, are filled. A corner where one
+  face runs on past the wall, for example into a porch edge, can keep a small notch.
+- Columns are only built if they are rectangular and at most 400 mm in one direction.
+
+This has been tried on one real house plan. Compare the result with the drawing.
 
 ## Spec format
 

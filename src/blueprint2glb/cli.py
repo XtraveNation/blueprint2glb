@@ -13,7 +13,15 @@ MESH = {".step", ".stp", ".stl", ".obj", ".ply", ".glb", ".gltf"}
 DRAWING = {".png", ".jpg", ".jpeg", ".webp", ".pdf"}
 
 
-def convert(source: Path, out: Path, units: str | None = None, height: float | None = None) -> Path:
+def convert(
+    source: Path,
+    out: Path,
+    units: str | None = None,
+    height: float | None = None,
+    walls: bool = False,
+    layers: list[str] | None = None,
+    skip_layers: list[str] | None = None,
+) -> Path:
     """Convert one file. Returns the GLB path."""
     suffix = source.suffix.lower()
     if suffix not in DXF | MESH | DRAWING | {".json"}:
@@ -24,8 +32,15 @@ def convert(source: Path, out: Path, units: str | None = None, height: float | N
         raise ValueError(f"{source} would be overwritten; choose another output folder with -o")
     if units and suffix in DRAWING | {".json"}:
         raise ValueError(f"--units does not apply to {suffix} input; it states its own units")
-    if height is not None and suffix not in DXF:
-        raise ValueError("--height only applies to DXF and DWG input")
+    dxf_only = {
+        "--height": height is not None,
+        "--walls": walls,
+        "--layers": layers,
+        "--skip-layers": skip_layers,
+    }
+    for option, given in dxf_only.items():
+        if given and suffix not in DXF:
+            raise ValueError(f"{option} only applies to DXF and DWG input")
     out.mkdir(parents=True, exist_ok=True)
     # tank.spec.json builds tank.glb, not tank.spec.glb
     name = source.stem.removesuffix(".spec")
@@ -41,7 +56,7 @@ def convert(source: Path, out: Path, units: str | None = None, height: float | N
         elif suffix in DXF:
             from .ingest.dxf import load_dxf
 
-            spec = load_dxf(source, units=units, height=height)
+            spec = load_dxf(source, units, height, walls, layers, skip_layers)
         else:
             from .ingest.drawing import read_drawing
 
@@ -70,6 +85,15 @@ def _write_spec(path: Path, spec: dict) -> None:
     path.write_text(text, encoding="utf-8")
 
 
+def _print_layers(source: Path) -> None:
+    from .ingest.dxf import list_layers
+
+    if source.suffix.lower() not in DXF:
+        raise ValueError("layers only applies to DXF and DWG input")
+    for layer, kinds in sorted(list_layers(source).items()):
+        print(f"{layer}: {', '.join(f'{n} {kind}' for kind, n in kinds.most_common())}")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="blueprint2glb", description=__doc__)
     parser.add_argument("--version", action="version", version=__version__)
@@ -79,9 +103,31 @@ def main(argv: list[str] | None = None) -> int:
     cmd.add_argument("-o", "--out", type=Path, default=Path("out"))
     cmd.add_argument("--units", choices=list(UNITS), help="units of the input file")
     cmd.add_argument("--height", type=float, help="extrusion height for flat DXF, in input units")
+    cmd.add_argument(
+        "--walls",
+        action="store_true",
+        help="floor plans: build walls from pairs of parallel lines, and convert nothing else",
+    )
+    cmd.add_argument(
+        "--layers", nargs="+", metavar="PATTERN", help="use only these DXF layers, e.g. '*wall*'"
+    )
+    cmd.add_argument("--skip-layers", nargs="+", metavar="PATTERN", help="ignore these DXF layers")
+    cmd = commands.add_parser("layers", help="list the layers of a DXF or DWG file")
+    cmd.add_argument("input", type=Path)
     args = parser.parse_args(argv)
     try:
-        glb = convert(args.input, args.out, args.units, args.height)
+        if args.command == "layers":
+            _print_layers(args.input)
+            return 0
+        glb = convert(
+            args.input,
+            args.out,
+            args.units,
+            args.height,
+            args.walls,
+            args.layers,
+            args.skip_layers,
+        )
     except (ValueError, RuntimeError, OSError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1

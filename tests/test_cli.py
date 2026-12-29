@@ -47,6 +47,24 @@ def test_units_and_height_options(tmp_path, capsys):
     np.testing.assert_allclose(skid["max"], [4000 * 0.0254, 150 * 0.0254, 0], atol=1e-6)
 
 
+def test_layer_options(tmp_path, capsys):
+    options = ("--layers", "tank", "pump", "--skip-layers", "PUMP")
+    assert run(capsys, EXAMPLES / "tank_skid.dxf", "-o", tmp_path, *options)[0] == 0
+    parts = json.loads((tmp_path / "manifest.json").read_text())["parts"]
+    assert [p["name"] for p in parts] == ["TANK_1"]
+    assert main(["layers", str(EXAMPLES / "tank_skid.dxf")]) == 0
+    assert "TANK: 1 CIRCLE" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "options", [("--height", "5"), ("--walls",), ("--layers", "a"), ("--skip-layers", "a")]
+)
+def test_dxf_options_are_rejected_for_other_input(tmp_path, capsys, options):
+    code, printed = run(capsys, EXAMPLES / "skid.spec.json", "-o", tmp_path, *options)
+    assert code == 1
+    assert f"{options[0]} only applies to DXF" in printed.err
+
+
 def test_manifest_bounds_of_a_rotated_part(tmp_path, capsys):
     scene = trimesh.Scene()
     turn = trimesh.transformations.rotation_matrix(np.pi / 4, [0, 1, 0])

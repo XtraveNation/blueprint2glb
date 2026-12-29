@@ -4,7 +4,9 @@ Closed outlines (polylines, circles, ellipses, splines) are extruded upwards fro
 A lone circle becomes a cylinder. An outline inside another on the same layer, at the same
 elevation and height, is a hole in it. Parts are named <layer>_<n>.
 
-Extrusion height: the entity's thickness, else the height argument, else 1 metre.
+With walls=True, pairs of parallel lines are extruded as walls instead, and nothing else is.
+
+Extrusion height: the entity's thickness, else the height argument, else 1 metre (walls 2.4 metres).
 """
 
 import shutil
@@ -12,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 from collections import Counter
+from fnmatch import fnmatchcase
 from pathlib import Path
 
 import numpy as np
@@ -23,6 +26,7 @@ from ezdxf.path import make_path
 from shapely.geometry import Point, Polygon
 
 from ..spec import UNITS
+from .walls import find_walls
 
 INSUNITS = {1: "in", 2: "ft", 4: "mm", 5: "cm", 6: "m"}
 OUTLINES = {"LWPOLYLINE", "POLYLINE", "CIRCLE", "ELLIPSE", "SPLINE"}
@@ -33,11 +37,21 @@ DWG_HELP = (
 )
 
 
-def load_dxf(path: Path, units: str | None = None, height: float | None = None) -> dict:
-    """Read the model space of a drawing. units overrides the file's; height is in those units."""
+def load_dxf(
+    path: Path,
+    units: str | None = None,
+    height: float | None = None,
+    walls: bool = False,
+    layers: list[str] | None = None,
+    skip_layers: list[str] | None = None,
+) -> dict:
+    """Read the model space of a drawing. units overrides the file's; height is in those units.
+
+    layers and skip_layers are case-insensitive glob patterns.
+    """
     if height is not None and not height > 0:
         raise ValueError(f"height must be positive, got {height}")
-    doc = _read_dwg(path) if path.suffix.lower() == ".dwg" else _read_dxf(path)
+    doc = _read(path)
 
     if units is None:
         code = doc.header.get("$INSUNITS", 0)
@@ -47,23 +61,44 @@ def load_dxf(path: Path, units: str | None = None, height: float | None = None) 
             raise ValueError(f"{path.name} {reason}; pass --units with one of {', '.join(UNITS)}")
     elif units not in UNITS:
         raise ValueError(f"units must be one of {', '.join(UNITS)}, got {units!r}")
-    default_height = height or round(1 / UNITS[units], 6)
+    default_height = height or round((2.4 if walls else 1) / UNITS[units], 6)
 
-    groups = {}  # (layer, base, height) -> [(polygon, circle or None)]
+    groups = {}  # (layer, base, height) -> [(polygon, circle or None)], or segments for walls
     skipped = Counter()
+    selected = False
+    add = _add_segments if walls else _add_outline
     for entity, layer in _entities(doc, doc.modelspace(), None, skipped):
-        reason = _add_outline(entity, layer, default_height, groups)
+        if (layers and not _matches(layer, layers)) or _matches(layer, skip_layers or []):
+            continue
+        selected = True
+        reason = add(entity, layer, default_height, groups)
         if reason:
             skipped[reason] += 1
+    if not selected and (layers or skip_layers):
+        raise ValueError(
+            f"the layer selection leaves nothing visible in {path.name}; "
+            "run 'blueprint2glb layers' on it to see its layers"
+        )
 
     parts = []
     count = Counter()
-    for (layer, base, tall), outlines in groups.items():
-        for shape in _nest(outlines):
+    for (layer, base, tall), members in groups.items():
+        if walls:
+            shapes, unpaired = find_walls(members, UNITS[units])
+            if unpaired:
+                skipped["lines without a parallel partner"] += unpaired
+        else:
+            shapes = _nest(members)
+        for shape in shapes:
             count[layer] += 1
             parts.append({"name": f"{layer}_{count[layer]}", **_part(shape, base, tall)})
 
     found = ", ".join(f"{n} {what}" for what, n in sorted(skipped.items())) or "nothing"
+    if not parts and walls:
+        raise ValueError(
+            f"{path.name} has no parallel lines 50 to 400 mm apart to build walls from "
+            f"(found {found}). Check --units and the layer selection"
+        )
     if not parts:
         raise ValueError(
             f"{path.name} has no closed polylines or circles to extrude (found {found}). Join loose "
@@ -74,6 +109,19 @@ def load_dxf(path: Path, units: str | None = None, height: float | None = None) 
     spec = {"units": units, "parts": parts}
     _recentre(spec, path.name)
     return spec
+
+
+def list_layers(path: Path) -> dict[str, Counter]:
+    """Count the visible entities of each type by layer, with block inserts expanded."""
+    doc = _read(path)
+    layers = {}
+    for entity, layer in _entities(doc, doc.modelspace(), None, Counter()):
+        layers.setdefault(layer, Counter())[entity.dxftype()] += 1
+    return layers
+
+
+def _matches(layer, patterns):
+    return any(fnmatchcase(layer.lower(), pattern.lower()) for pattern in patterns)
 
 
 def _recentre(spec, filename):
@@ -90,6 +138,10 @@ def _recentre(spec, filename):
             ring[:] = np.round(np.asarray(ring) - origin, 6).tolist() if ring else []
     spec["origin"] = origin.tolist()
     print(f"note: {filename}: moved by {(-origin).tolist()} {spec['units']}", file=sys.stderr)
+
+
+def _read(path):
+    return _read_dwg(path) if path.suffix.lower() == ".dwg" else _read_dxf(path)
 
 
 def _read_dxf(path):
@@ -159,9 +211,6 @@ def _add_outline(entity, layer, default_height, groups):
     if np.ptp(points[:, 2]) > size * 1e-6:
         return f"tilted {kind}"
 
-    thickness = entity.dxf.thickness if entity.dxf.is_supported("thickness") else 0
-    if thickness and entity.dxf.extrusion.z < 0:  # a mirrored entity's thickness points down
-        thickness = -thickness
     circle = None
     if kind == "CIRCLE":
         center = entity.ocs().to_wcs(entity.dxf.center)
@@ -171,11 +220,36 @@ def _add_outline(entity, layer, default_height, groups):
         polygon = Polygon(points[:, :2])
     if not polygon.is_valid or polygon.area <= 0:
         return f"self-intersecting {kind}"
-    base = points[0, 2] + min(thickness, 0)
-    key = (layer, round(float(base), 6), round(abs(thickness) or default_height, 6))
-    outlines = groups.setdefault(key, [])
-    outlines.append((polygon, circle))
+    key = (layer, *_base_and_height(entity, points[0, 2], default_height))
+    groups.setdefault(key, []).append((polygon, circle))
     return None
+
+
+def _add_segments(entity, layer, default_height, groups):
+    """Add the straight edges of a line or polyline to its group, or return why there are none."""
+    kind = entity.dxftype()
+    if kind == "LINE":
+        lines = [entity]
+    elif kind == "LWPOLYLINE" or (
+        kind == "POLYLINE" and (entity.is_2d_polyline or entity.is_3d_polyline)
+    ):
+        lines = [e for e in entity.virtual_entities() if e.dxftype() == "LINE"]
+    else:
+        return kind
+    # A plan is flat: a line that climbs is not a wall face.
+    flat = [e for e in lines if abs(e.dxf.start.z - e.dxf.end.z) < 1e-6]
+    for line in flat:
+        start, end = line.dxf.start, line.dxf.end
+        key = (layer, *_base_and_height(entity, start.z, default_height))
+        groups.setdefault(key, []).append([(start.x, start.y), (end.x, end.y)])
+    return None if flat else f"curved or tilted {kind}"
+
+
+def _base_and_height(entity, z, default_height):
+    thickness = entity.dxf.thickness if entity.dxf.is_supported("thickness") else 0
+    if thickness and entity.dxf.extrusion.z < 0:  # a mirrored entity's thickness points down
+        thickness = -thickness
+    return round(float(z + min(thickness, 0)), 6), round(abs(thickness) or default_height, 6)
 
 
 def _path_size(path):
