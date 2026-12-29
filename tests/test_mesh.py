@@ -100,3 +100,12 @@ def test_damaged_files(tmp_path, name):
     path.write_text("hello")
     with pytest.raises(ValueError, match=name):
         load_mesh(path)
+
+
+def test_step_reader_placeholder_names_become_file_names(tmp_path):
+    scene = trimesh.Scene()
+    for name in ("=>[0:1:1:3]", "=>[0:1:1:2]", "bracket_1"):
+        scene.add_geometry(trimesh.creation.box(), node_name=name, geom_name=name)
+    path = tmp_path / "bracket.glb"
+    path.write_bytes(scene.export(file_type="glb"))
+    assert sorted(load_mesh(path).graph.nodes_geometry) == ["bracket_1", "bracket_2", "bracket_3"]

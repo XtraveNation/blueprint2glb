@@ -18,6 +18,11 @@ STEP and mesh files skip the spec: their geometry is converted directly.
   not use this path for drawings you may not share. All other formats are converted on your machine.
 - **DXF and DWG files are treated as flat plans.** Closed outlines are extruded upwards. Loose lines,
   text and 3D solids are not converted. Export 3D CAD models as STEP instead.
+- **Architectural floor plans often convert badly.** Walls drawn as separate lines are not extruded,
+  while closed footprint or dimension outlines are. Check the units too: a file header can be wrong,
+  so compare the printed size with what you expect and use `--units` to override it.
+- **STEP has been tried on the [NIST PMI test models](https://www.nist.gov/ctl/smart-connected-systems-division/smart-connected-manufacturing-systems-group/mbe-pmi-0)**,
+  which are single machined parts, not large assemblies.
 - **DWG needs an external converter**: [ODA File Converter](https://www.opendesign.com/guestfiles/oda_file_converter)
   or LibreDWG's `dwg2dxf`, on `PATH`.
 - **STL, OBJ and PLY are read as Z-up.** A file saved Y-up will lie on its side.

@@ -53,6 +53,9 @@ def convert(source: Path, out: Path, units: str | None = None, height: float | N
         scene = build_scene(spec)
 
     glb = export.write(scene, out, name)
+    # Printed so that wrong units show up at once: a house 0.9 m wide was not drawn in mm.
+    x, y, z = scene.extents
+    print(f"size: {x:.4g} x {z:.4g} m in plan, {y:.4g} m high")
     if spec is not None and suffix in DXF:
         _write_spec(out / f"{name}.spec.json", spec)
     return glb

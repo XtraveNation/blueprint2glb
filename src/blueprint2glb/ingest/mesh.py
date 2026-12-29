@@ -78,6 +78,12 @@ def _named_scene(loaded, transform, path):
     ]
     if not nodes:
         raise ValueError(f"{path} contains no surfaces to convert")
+    # trimesh uses the file name or "geometry_N", and STEP readers "=>[0:1:1:2]", for unnamed parts.
+    unnamed = {
+        n for n in nodes if n == path.name or re.fullmatch(r"(geometry_\d+|=>\[[\d:]+\])(_\d+)?", n)
+    }
+    taken = set(nodes) - unnamed
+    count = 0
     for node in nodes:
         matrix, geometry = loaded.graph[node]
         mesh = loaded.geometry[geometry]
@@ -88,9 +94,13 @@ def _named_scene(loaded, transform, path):
                     baseColorFactor=[82, 95, 108, 255], metallicFactor=0.2, roughnessFactor=0.7
                 )
             )
-        # trimesh names a part after the file, or "geometry_N", when the file has no name for it.
-        unnamed = node == path.name or re.fullmatch(r"geometry_\d+", node)
-        name = path.stem if unnamed and len(nodes) == 1 else node
+        name = node
+        if node in unnamed:
+            name = path.stem
+            while len(nodes) > 1 and (name == path.stem or name in taken):
+                count += 1
+                name = f"{path.stem}_{count}"
+            taken.add(name)
         scene.geometry[geometry] = mesh
         scene.graph.update(frame_to=name, matrix=transform @ matrix, geometry=geometry)
     return scene
