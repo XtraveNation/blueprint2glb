@@ -18,8 +18,9 @@ It does not work for every design. Compare the printed size and any notes with w
 - **Reading drawings (PNG, JPG, WEBP, PDF) has never been tried against the real API**, only against
   a stand-in, so nobody knows how well it reads. An AI model does the reading and can be wrong: check
   every dimension in the generated spec, not only those under `assumptions`.
-- **Drawings are sent to Anthropic's API**, which needs a key and costs money per drawing. Do not use
-  this path for drawings you may not share. Everything else is converted on your machine.
+- **Drawings are sent to the AI provider you configure** (Anthropic's API by default), which may cost
+  money. Do not use this path for drawings you may not share, unless the model runs on your own
+  hardware. Everything else is converted on your machine.
 - **DWG needs an external converter** on `PATH`:
   [ODA File Converter](https://www.opendesign.com/guestfiles/oda_file_converter) or LibreDWG's
   `dwg2dxf`. DWG itself is not tested.
@@ -70,6 +71,20 @@ blueprint2glb convert drawing.pdf -o out
 This writes `out/drawing.spec.json` before building. Check it against the drawing, correct it, then
 convert the spec itself: `blueprint2glb convert out/drawing.spec.json -o out`. Set
 `BLUEPRINT2GLB_MODEL` to use a different Claude model.
+
+### Other AI providers
+
+Set `BLUEPRINT2GLB_BASE_URL` to use any OpenAI-compatible server instead (OpenAI, OpenRouter, Ollama,
+LM Studio, vLLM). No extra package is needed.
+
+| Variable | Meaning |
+| --- | --- |
+| `BLUEPRINT2GLB_BASE_URL` | for example `https://api.openai.com/v1` or `http://localhost:11434/v1` |
+| `BLUEPRINT2GLB_MODEL` | required: a model on that server that reads images |
+| `BLUEPRINT2GLB_API_KEY` | the server's key, if it wants one |
+
+This path takes PNG, JPG and WEBP, not PDF. It has been tested only against a stand-in server, and
+small local models are likely to misread dimensions.
 
 ## Supported formats
 
